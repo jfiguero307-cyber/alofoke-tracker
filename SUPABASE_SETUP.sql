@@ -15,10 +15,28 @@ CREATE TABLE IF NOT EXISTS public.superchats (
   participant TEXT NOT NULL DEFAULT 'Sin asignar',
   match_reason TEXT,
   message TEXT,
-  source TEXT NOT NULL DEFAULT 'seed'
+  source TEXT NOT NULL DEFAULT 'seed',
+  author_channel_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_superchats_timestamp ON public.superchats (timestamp);
 CREATE INDEX IF NOT EXISTS idx_superchats_participant ON public.superchats (participant);
+
+CREATE TABLE IF NOT EXISTS public.donor_profiles (
+  author_channel_id TEXT PRIMARY KEY,
+  author TEXT,
+  joined_date TEXT,
+  account_age_days INTEGER,
+  subscribers_num INTEGER,
+  videos_num INTEGER,
+  views_num BIGINT,
+  is_member BOOLEAN NOT NULL DEFAULT false,
+  badge_text TEXT,
+  trust_score INTEGER NOT NULL DEFAULT 50,
+  trust_label TEXT NOT NULL DEFAULT 'SIN VERIFICAR',
+  signals TEXT,
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_donor_profiles_score ON public.donor_profiles (trust_score);
 
 CREATE TABLE IF NOT EXISTS public.channel_metrics (
   id BIGSERIAL PRIMARY KEY,
@@ -108,3 +126,4 @@ ALTER TABLE public.gift_rollups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.participant_overrides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stream_gaps ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.streams ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.donor_profiles ENABLE ROW LEVEL SECURITY;

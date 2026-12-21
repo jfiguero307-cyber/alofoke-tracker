@@ -352,6 +352,9 @@ STATE = {
     "seen_gift_ids": BoundedSeenSet(15000),
     "seen_insult_ids": BoundedSeenSet(5000),
     "overrides": {},  # superchat_id -> participant
+    "donor_profiles": {},      # author_channel_id -> profile dict
+    "donor_by_author": {},     # author handle -> author_channel_id
+    "donor_queued": set(),     # channel IDs currently queued or checked this session
     "chat_mode": "—",
     "ticker_superchats": 0,
     "replay_superchats": 0,
@@ -1072,6 +1075,19 @@ def supabase_load():
         except Exception:
             pass
 
+        try:
+            dp_rows = _supabase_fetch_all("donor_profiles?select=*", max_rows=5000)
+            with STATE_LOCK:
+                for dp in dp_rows:
+                    cid = dp.get("author_channel_id")
+                    if not cid:
+                        continue
+                    STATE["donor_profiles"][cid] = dp
+                    if dp.get("author"):
+                        STATE["donor_by_author"][dp["author"]] = cid
+        except Exception:
+            pass
+
         with STATE_LOCK:
             STATE["supabase_loaded"] = True
             STATE["supabase_last_sync"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1082,10 +1098,186 @@ def supabase_load():
 
 
 def supabase_save_async(item):
-    payload = {k: item.get(k) for k in ("id", "timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "participant", "match_reason", "message", "source")}
+    payload = {k: item.get(k) for k in ("id", "timestamp", "video_id", "type", "author", "author_channel_id", "amount_text", "amount_val", "currency", "participant", "match_reason", "message", "source")}
     if not payload.get("source"):
         payload["source"] = "chat"
     _supabase_post_async("superchats", payload, prefer="resolution=ignore-duplicates,return=minimal")
+
+
+DONOR_QUEUE = queue.Queue(maxsize=400)
+
+
+def _parse_int_metric(txt):
+    if not txt:
+        return None
+    val = _parse_abbreviated_count(txt)
+    return int(val) if val is not None else None
+
+
+def _age_short(days):
+    if days is None:
+        return ""
+    if days >= 365:
+        return f"{days // 365}a"
+    if days >= 30:
+        return f"{days // 30}m"
+    return f"{days}d"
+
+
+def score_donor_profile(author, joined_date, age_days, subs_num, vids_num, views_num, badge_text):
+    """Transparent 0-100 account-activity score using public YouTube signals ONLY."""
+    score = 30
+    signals = []
+    if age_days is not None:
+        if age_days >= 1825:
+            score += 40
+        elif age_days >= 730:
+            score += 28
+        elif age_days >= 365:
+            score += 16
+        elif age_days >= 90:
+            score += 6
+        elif age_days >= 30:
+            score -= 12
+        else:
+            score -= 26
+        signals.append(f"{joined_date} ({_age_short(age_days)})")
+    else:
+        signals.append("Fecha oculta")
+
+    if vids_num is not None:
+        if vids_num >= 10:
+            score += 15
+        elif vids_num >= 1:
+            score += 8
+        signals.append(f"{vids_num:,} vid")
+    else:
+        signals.append("0 vid públicos")
+
+    if subs_num is not None:
+        if subs_num >= 100:
+            score += 10
+        elif subs_num >= 1:
+            score += 5
+        signals.append(f"{subs_num:,} subs")
+
+    if views_num is not None and views_num >= 1000:
+        score += 5
+        signals.append(f"{views_num:,} vistas")
+
+    bl = (badge_text or "").lower()
+    is_member = any(k in bl for k in ("member", "miembro"))
+    if any(k in bl for k in ("moderator", "moderador", "verified", "verificado")):
+        score += 20
+        signals.append(badge_text)
+    elif is_member:
+        score += 10
+        signals.append(badge_text)
+
+    if author and (re.match(r"^@user-[a-z0-9]{6,}$", author.lower()) or re.search(r"-[a-z0-9]{3}$", author.lower())):
+        score -= 6
+        signals.append("handle auto")
+
+    score = max(0, min(100, int(score)))
+    if score >= 70:
+        label = "ACTIVA"
+    elif score >= 45:
+        label = "ESTÁNDAR"
+    elif score >= 25:
+        label = "RECIENTE"
+    else:
+        label = "NUEVA/RIESGO"
+    return score, label, is_member, " · ".join(signals)
+
+
+def inspect_donor_channel(cid, author="", badge_text=""):
+    """Fetch public YouTube /about metadata for a Super Chat sender and return scored profile."""
+    if not cid or not cid.startswith("UC"):
+        return None
+    joined_date = None
+    age_days = None
+    subs_num = None
+    vids_num = None
+    views_num = None
+    try:
+        ab = http_get(f"https://www.youtube.com/channel/{cid}/about", extra_headers={"Accept-Language": "en-US,en;q=0.9"})
+        jm = re.search(r'"joinedDateText":\{"content":"([^"]+)"\}', ab) or re.search(r'(Joined [A-Z][a-z]+ \d+, \d{4})', ab)
+        if jm:
+            raw_j = jm.group(1).strip()
+            joined_date = raw_j.replace("Joined ", "Desde ")
+            try:
+                dt = datetime.datetime.strptime(raw_j.replace("Joined ", ""), "%b %d, %Y").replace(tzinfo=datetime.timezone.utc)
+                age_days = max(0, (datetime.datetime.now(datetime.timezone.utc) - dt).days)
+            except Exception:
+                pass
+        sm = re.search(r'"subscriberCountText":"([^"]+)"', ab)
+        vm = re.search(r'"videoCountText":"([^"]+)"', ab)
+        vwm = re.search(r'"viewCountText":"([^"]+)"', ab)
+        if sm:
+            subs_num = _parse_int_metric(sm.group(1))
+        if vm:
+            vids_num = _parse_int_metric(vm.group(1))
+        if vwm:
+            views_num = _parse_int_metric(vwm.group(1))
+    except Exception:
+        return None
+
+    score, label, is_member, signals = score_donor_profile(author, joined_date, age_days, subs_num, vids_num, views_num, badge_text)
+    prof = {
+        "author_channel_id": cid,
+        "author": author,
+        "joined_date": joined_date,
+        "account_age_days": age_days,
+        "subscribers_num": subs_num,
+        "videos_num": vids_num,
+        "views_num": views_num,
+        "is_member": is_member,
+        "badge_text": badge_text,
+        "trust_score": score,
+        "trust_label": label,
+        "signals": signals,
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    return prof
+
+
+def enqueue_donor_check(cid, author="", badge_text=""):
+    if not cid or not cid.startswith("UC"):
+        return
+    now_ep = time.time()
+    with STATE_LOCK:
+        existing = STATE["donor_profiles"].get(cid)
+        if existing:
+            chk_ep = _parse_any_ts(existing.get("checked_at")) or 0
+            if (now_ep - chk_ep) < 604800:  # 7 days cache
+                return
+        if cid in STATE["donor_queued"]:
+            return
+        STATE["donor_queued"].add(cid)
+    try:
+        DONOR_QUEUE.put_nowait((cid, author, badge_text))
+    except queue.Full:
+        pass
+
+
+def donor_worker_loop():
+    while True:
+        try:
+            cid, author, badge_text = DONOR_QUEUE.get(timeout=5)
+        except queue.Empty:
+            continue
+        try:
+            prof = inspect_donor_channel(cid, author, badge_text)
+            if prof:
+                with STATE_LOCK:
+                    STATE["donor_profiles"][cid] = prof
+                    if author:
+                        STATE["donor_by_author"][author] = cid
+                _supabase_post_async("donor_profiles", prof, prefer="resolution=merge-duplicates,return=minimal")
+                BROKER.publish("donor", prof)
+        except Exception:
+            pass
+        time.sleep(1.8)  # polite rate limit to avoid YouTube 429
 
 
 def flush_gift_rollups():
@@ -1843,6 +2035,9 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
             return False
 
     author = _extract_runs_text(r.get("authorName")) or "Anónimo"
+    author_cid = r.get("authorExternalChannelId") or ""
+    badges = [b.get("liveChatAuthorBadgeRenderer", {}).get("tooltip", "") for b in (r.get("authorBadges") or [])]
+    badge_text = ", ".join(b for b in badges if b)
     amt_text = _extract_runs_text(r.get("purchaseAmountText")) or "$0"
     msg = _extract_runs_text(r.get("message"))
     if not msg and sc_type == "SuperSticker":
@@ -1866,6 +2061,8 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
         "video_id": vid,
         "type": sc_type,
         "author": author,
+        "author_channel_id": author_cid,
+        "badge_text": badge_text,
         "amount_text": amt_text,
         "amount_val": val,
         "currency": curr,
@@ -1880,6 +2077,8 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
         if sid in STATE["overrides"]:
             entry["participant"] = STATE["overrides"][sid]
             entry["match_reason"] = "manual"
+        if author_cid and author:
+            STATE["donor_by_author"][author] = author_cid
         STATE["seen_ids"].add(sid)
         STATE["superchats"].append(entry)
         if from_ticker:
@@ -1888,7 +2087,10 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
         if ins_term:
             record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
     append_superchat(entry)
-    BROKER.publish("superchat", {**entry, "usd_equiv": usd_eq})
+    if author_cid:
+        enqueue_donor_check(author_cid, author, badge_text)
+    prof_now = STATE["donor_profiles"].get(author_cid) if author_cid else None
+    BROKER.publish("superchat", {**entry, "usd_equiv": usd_eq, "donor_profile": prof_now})
     if not from_ticker and source_override != "replay":
         check_live_alerts_and_spikes(entry, usd_eq)
     return True
@@ -2374,14 +2576,20 @@ def build_stats(window="all", video_id=None):
             if c != "USD":
                 gd["other"][c] = round(gd["other"].get(c, 0.0) + v, 2)
 
+            ac_id = s.get("author_channel_id") or STATE["donor_by_author"].get(author)
+            dp_obj = STATE["donor_profiles"].get(ac_id) if ac_id else None
             enriched_recent.append({
-                **s, "usd_equiv": usd_eq, "fx_rate_to_usd": fx_rate, "match_reason": reason,
+                **s, "usd_equiv": usd_eq, "fx_rate_to_usd": fx_rate, "match_reason": reason, "donor_profile": dp_obj,
             })
+
+        def _dp_for(auth):
+            ac_id = STATE["donor_by_author"].get(auth)
+            return STATE["donor_profiles"].get(ac_id) if ac_id else None
 
         def format_donors(dmap, limit=10):
             items = sorted(dmap.items(), key=lambda kv: (kv[1]["usd"], kv[1]["count"], kv[0].lower()), reverse=True)
             return [
-                {"author": a, "count": info["count"], "usd": info["usd"], "other": info["other"], "last_time": info["last_time"]}
+                {"author": a, "count": info["count"], "usd": info["usd"], "other": info["other"], "last_time": info["last_time"], "donor_profile": _dp_for(a)}
                 for a, info in items[:limit]
             ]
 
@@ -2468,6 +2676,7 @@ def build_stats(window="all", video_id=None):
                 "last_time": info["last_time"],
                 "primary_participant": by_p_sorted[0][0] if by_p_sorted else "Sin asignar",
                 "breakdown": [{"participant": k, "usd": v} for k, v in by_p_sorted],
+                "donor_profile": _dp_for(author),
             }
             if len(global_top) < 25:
                 global_top.append(obj)
@@ -2827,6 +3036,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .feed-time { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .feed-mid { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; flex-wrap: wrap; }
   .feed-author { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-soft); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .trust-pill { display: inline-flex; align-items: center; font-family: var(--font-mono); font-size: 9px; font-weight: 600; padding: 1px 5px; margin-left: 5px; border-radius: 2px; border: 1px solid #35353c; color: var(--muted); vertical-align: middle; cursor: help; }
+  .trust-pill.ok { border-color: #15803d; color: #4ade80; background: rgba(74,222,128,0.08); }
+  .trust-pill.mid { border-color: #52525b; color: #d4d4d8; background: rgba(212,212,216,0.07); }
+  .trust-pill.warn { border-color: #b45309; color: #fbbf24; background: rgba(251,191,36,0.09); }
+  .trust-pill.bad { border-color: #e10600; color: #f87171; background: rgba(225,6,0,0.14); }
   .feed-target { flex-shrink: 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink); border: 1px solid #35353c; padding: 2px 6px; background: #1c1c20; }
   .feed-target.lead { border-color: var(--accent); color: #fff; }
   .feed-msg { font-size: 13px; line-height: 1.42; color: #b8b8c0; word-break: break-word; }
@@ -3152,6 +3366,16 @@ const money = v => "$" + Number(v || 0).toLocaleString("en-US", { minimumFractio
 const fmtOther = obj => Object.entries(obj || {}).map(([k,v]) => `${k} ${Number(v).toLocaleString("en-US",{maximumFractionDigits:2})}`).join(" · ");
 const winLabels = { all: "Todo", today: "Hoy RD", "24h": "24h", "6h": "6h", "1h": "1h" };
 const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", emoji: "emoji", aproximado: "aprox.", manual: "manual", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
+
+function trustBadge(dp) {
+  if (!dp || !dp.trust_label) return "";
+  const sc = Number(dp.trust_score || 0);
+  const cls = sc >= 70 ? "ok" : (sc >= 45 ? "mid" : (sc >= 25 ? "warn" : "bad"));
+  const days = dp.account_age_days;
+  const age = days == null ? "" : (days >= 365 ? `${Math.floor(days/365)}a ` : (days >= 30 ? `${Math.floor(days/30)}m ` : `${days}d `));
+  const tip = `Score actividad: ${sc}/100 (${dp.trust_label}) · ${dp.signals || ""}\nNota: estima antigüedad y actividad pública en YouTube; no prueba con 100% si es persona real o cuenta secundaria.`;
+  return `<span class="trust-pill ${cls}" title="${esc(tip)}">${esc(age + dp.trust_label)}</span>`;
+}
 
 function fmtTime(utcStr) {
   if (!utcStr) return "—";
@@ -3496,7 +3720,7 @@ function render(d) {
             <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}${esc(srcTxt)}</span>
           </div>
           <div class="feed-mid">
-            <span class="feed-author">${esc(s.author)}</span>
+            <span class="feed-author">${esc(s.author)}${trustBadge(s.donor_profile)}</span>
             <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
               ${rTxt?`<span style="font-family:var(--font-mono);font-size:9.5px;color:var(--muted)">${esc(rTxt)}</span>`:""}
               <span class="feed-target ${isLeadTag?"lead":""}">${esc(s.participant)}</span>
@@ -3513,7 +3737,7 @@ function render(d) {
   const gList = (d.global_top_donors || []).filter(g => !q || g.author.toLowerCase().includes(q) || g.primary_participant.toLowerCase().includes(q));
   const gMax = gList[0] ? Math.max(gList[0].usd, 1) : 1;
   document.getElementById("globalDonors").innerHTML = gList.length
-    ? gList.map((g, i) => `<div class="g-row"><span class="pos">${String(i+1).padStart(2,"0")}</span><div class="g-who"><div class="g-author">${esc(g.author)}</div><div class="g-break">${esc((g.breakdown||[]).map(b=>`${b.participant}: ${money(b.usd)}`).join(" · "))}</div></div><div class="d-track"><div class="d-fill" style="width:${g.usd>0?Math.max(4,g.usd/gMax*100).toFixed(1):0}%;background:${i===0?'var(--accent)':'var(--bar-top)'}"></div></div><span class="d-sc">${g.count} SC</span><span class="d-usd">${money(g.usd)}</span></div>`).join("")
+    ? gList.map((g, i) => `<div class="g-row"><span class="pos">${String(i+1).padStart(2,"0")}</span><div class="g-who"><div class="g-author">${esc(g.author)}${trustBadge(g.donor_profile)}</div><div class="g-break">${esc((g.breakdown||[]).map(b=>`${b.participant}: ${money(b.usd)}`).join(" · "))}</div></div><div class="d-track"><div class="d-fill" style="width:${g.usd>0?Math.max(4,g.usd/gMax*100).toFixed(1):0}%;background:${i===0?'var(--accent)':'var(--bar-top)'}"></div></div><span class="d-sc">${g.count} SC</span><span class="d-usd">${money(g.usd)}</span></div>`).join("")
     : `<div class="empty">Sin donadores registrados en esta ventana.</div>`;
 
   const cross = (d.anomalies && d.anomalies.cross_team_donors) || [];
@@ -3843,6 +4067,10 @@ function connectSSE() {
   es.addEventListener("override", () => {
     clearTimeout(sseDebounce);
     sseDebounce = setTimeout(refresh, 150);
+  });
+  es.addEventListener("donor", () => {
+    clearTimeout(sseDebounce);
+    sseDebounce = setTimeout(refresh, 400);
   });
 }
 
@@ -4211,7 +4439,9 @@ function showCurrent() {
   document.getElementById("rAmt").textContent = s.amount_text || money(usd);
   const isFx = (s.currency || "USD").toUpperCase() !== "USD" && usd > 0;
   document.getElementById("rFx").textContent = isFx ? `≈ ${money(usd)} USD (${s.currency})` : `${s.currency || "USD"}`;
-  document.getElementById("rAuthor").textContent = s.author || "Anónimo";
+  const dp = s.donor_profile;
+  const dpTxt = dp && dp.trust_label ? ` · ${dp.account_age_days != null ? (dp.account_age_days >= 365 ? Math.floor(dp.account_age_days/365)+"a " : (dp.account_age_days >= 30 ? Math.floor(dp.account_age_days/30)+"m " : dp.account_age_days+"d ")) : ""}${dp.trust_label} (${dp.trust_score}/100)` : "";
+  document.getElementById("rAuthor").textContent = (s.author || "Anónimo") + dpTxt;
   document.getElementById("rTime").textContent = fmtRD(s.timestamp);
   document.getElementById("rTarget").textContent = s.participant || "Sin asignar";
   const rLbl = reasonLabels[s.match_reason] || "";
@@ -4596,6 +4826,8 @@ if __name__ == "__main__":
     ts.start()
     td = threading.Thread(target=digest_loop, daemon=True)
     td.start()
+    tdw = threading.Thread(target=donor_worker_loop, daemon=True)
+    tdw.start()
     with ThreadedTCPServer(("0.0.0.0", PORT), Handler) as httpd:
         print(f"Alofoke Super Chat Tracker 24/7 listening on port {PORT}", flush=True)
         httpd.serve_forever()

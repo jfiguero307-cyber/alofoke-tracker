@@ -16,6 +16,7 @@ LOG_FILE = os.path.join(DATA_DIR, "superchats.jsonl")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
     "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+999",
 }
 
 PARTICIPANTS = {
@@ -116,13 +117,22 @@ def http_post_json(url, payload):
 
 
 def discover_live():
-    html = http_get(CHANNEL_LIVE_URL)
-    vid_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
-    title_m = re.search(r"<title>(.*?)</title>", html)
-    is_live = '"isLive":true' in html
-    vid = vid_m.group(1) if vid_m else None
-    title = title_m.group(1).replace(" - YouTube", "") if title_m else "Desconocido"
-    return vid, title, is_live
+    for url in (CHANNEL_LIVE_URL, "https://www.youtube.com/@Alofokeradioshow/streams"):
+        html = http_get(url)
+        is_live = '"isLive":true' in html or '"style":"LIVE"' in html
+        live_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"[^}]{0,400}"isLive":true', html)
+        if not live_m:
+            live_m = re.search(r'"isLive":true[^}]{0,400}"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if not live_m and is_live:
+            live_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if live_m:
+            vid = live_m.group(1)
+            vhtml = http_get(f"https://www.youtube.com/watch?v={vid}")
+            title_m = re.search(r"<title>(.*?)</title>", vhtml)
+            title = title_m.group(1).replace(" - YouTube", "") if title_m else "En Vivo"
+            if '"isLive":true' in vhtml:
+                return vid, title, True
+    return None, "Sin directo activo", False
 
 
 def get_chat_init(video_id):

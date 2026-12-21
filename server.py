@@ -2,6 +2,8 @@ import collections
 import csv
 import datetime
 import difflib
+import hashlib
+import hmac
 import http.server
 import io
 import json
@@ -23,6 +25,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 LOG_FILE = os.path.join(DATA_DIR, "superchats.jsonl")
 SEED_FILE = os.path.join(BASE_DIR, "seed_superchats.jsonl")
+RD_TZ = datetime.timezone(datetime.timedelta(hours=-4))  # Santo Domingo AST (no DST)
 
 # Optional external integrations via env vars (no secrets in repo)
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
@@ -31,6 +34,21 @@ DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 ALERT_MIN_USD = float(os.environ.get("ALERT_MIN_USD", "50"))
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+HOURLY_DIGEST = os.environ.get("HOURLY_DIGEST", "true").lower() in ("1", "true", "yes")
+
+CURRENCY_REGIONS = {
+    "USD": "EE. UU. / Intl", "DOP": "Rep. Dom.", "EUR": "Europa", "BRL": "Brasil",
+    "ARS": "Argentina", "COP": "Colombia", "MXN": "México", "CLP": "Chile",
+    "PEN": "Perú", "CAD": "Canadá", "GBP": "Reino Unido", "HNL": "Honduras",
+    "GTQ": "Guatemala", "CRC": "Costa Rica", "NIO": "Nicaragua", "PAB": "Panamá",
+    "PYG": "Paraguay", "UYU": "Uruguay", "BOB": "Bolivia", "AED": "Emiratos",
+    "SAR": "Arabia Saudita", "QAR": "Qatar", "CHF": "Suiza", "AUD": "Australia",
+    "NZD": "N. Zelanda", "JPY": "Japón", "KRW": "Corea", "HKD": "Hong Kong",
+    "SGD": "Singapur", "TWD": "Taiwán", "CNY": "China", "PHP": "Filipinas",
+    "INR": "India", "ILS": "Israel", "TRY": "Turquía", "PLN": "Polonia",
+    "SEK": "Suecia", "NOK": "Noruega", "DKK": "Dinamarca", "ZAR": "Sudáfrica",
+}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -267,11 +285,18 @@ SUBS_STATE = {
     "delta": 0,
     "views": None,
     "videos": None,
+    "likes": None,
+    "viewers": None,
+    "viewers_peak": None,
+    "marathon_start": None,
+    "stream_title": None,
     "source": None,
     "is_estimate": True,
     "updated_at": None,
     "error": None,
-    "history": [],  # list of {"t": epoch, "count": int}
+    "last_persist_ts": 0.0,
+    "last_meta_ts": 0.0,
+    "history": [],  # list of {"t": epoch, "count": int, "likes": int|None, "viewers": int|None}
 }
 
 
@@ -311,19 +336,26 @@ STATE = {
     "title": "La Casa de Alofoke 3 (En Vivo)",
     "is_live": False,
     "last_poll": None,
+    "last_poll_epoch": 0.0,
     "last_error": None,
     "total_chat_actions": 0,
     "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    "started_epoch": time.time(),
     "stream_history": [],
     "superchats": [],
     "seen_ids": set(),
     "seen_chat_ids": BoundedSeenSet(30000),
     "seen_member_ids": BoundedSeenSet(10000),
     "seen_gift_ids": BoundedSeenSet(15000),
+    "seen_insult_ids": BoundedSeenSet(5000),
+    "overrides": {},  # superchat_id -> participant
     "chat_mode": "—",
     "ticker_superchats": 0,
+    "replay_superchats": 0,
     "gifts_total": 0,
     "gifts_by_type": {},
+    "gifts_hourly": {},        # (bucket_hour, gift) -> count
+    "gifts_dirty": set(),      # set of (bucket_hour, gift) pending Supabase upsert
     "gifts_recent": [],
     "alofoke_insults_chat": 0,
     "alofoke_insults_sc": 0,
@@ -334,11 +366,15 @@ STATE = {
     "gifted_memberships_total": 0,
     "memberships_recent": [],
     "spikes": [],
+    "events": [],              # leader changes / day switches / notable events
+    "gaps": [],                # polling gaps > 60s
     "last_spike_key": {},
     "last_leader": None,
     "supabase_loaded": False,
     "supabase_last_error": None,
+    "supabase_last_sync": None,
     "alerts_sent": 0,
+    "backfill_status": None,
 }
 
 
@@ -605,6 +641,12 @@ def refresh_official_cut(force=False):
             OFFICIAL_STATE["error"] = None
             OFFICIAL_STATE["points"] = pts_map
             OFFICIAL_STATE["total_pts"] = total_pts
+        _supabase_post_async(
+            "official_cuts",
+            {"cut_id": cut_id, "cut_title": cut_title, "total_pts": total_pts, "data": pts_map,
+             "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
     except Exception as exc:
         with OFFICIAL_LOCK:
             OFFICIAL_STATE["error"] = str(exc)
@@ -757,17 +799,53 @@ def detect_alofoke_insult(message):
     return None
 
 
-def record_insult(source, author, message, term, timestamp=None):
+def _stable_id(prefix, *parts):
+    h = hashlib.sha256("|".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}_{h}"
+
+
+def _to_iso_utc(ts_str):
+    try:
+        return datetime.datetime.fromtimestamp(_parse_ts(ts_str), tz=datetime.timezone.utc).isoformat()
+    except Exception:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _parse_any_ts(val):
+    if not val:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    try:
+        if s.endswith(" UTC"):
+            return _parse_ts(s)
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def record_insult(source, author, message, term, timestamp=None, persist=True, item_id=None):
     ts = timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    iid = item_id or _stable_id("ins", source, author, ts[:16], message[:100])
+    if iid in STATE["seen_insult_ids"]:
+        return
+    STATE["seen_insult_ids"].add(iid)
     if source == "SuperChat":
         STATE["alofoke_insults_sc"] += 1
     else:
         STATE["alofoke_insults_chat"] += 1
     STATE["alofoke_insults_recent"].append({
-        "timestamp": ts, "source": source, "author": author or "Anónimo", "term": term, "message": message,
+        "id": iid, "timestamp": ts, "source": source, "author": author or "Anónimo", "term": term, "message": message,
     })
-    if len(STATE["alofoke_insults_recent"]) > 60:
-        STATE["alofoke_insults_recent"] = STATE["alofoke_insults_recent"][-60:]
+    if len(STATE["alofoke_insults_recent"]) > 150:
+        STATE["alofoke_insults_recent"] = STATE["alofoke_insults_recent"][-150:]
+    if persist:
+        _supabase_post_async(
+            "alofoke_insults",
+            {"id": iid, "ts": _to_iso_utc(ts), "source": source, "author": author or "Anónimo", "term": term, "message": message[:1000]},
+            prefer="resolution=ignore-duplicates,return=minimal",
+        )
 
 
 def send_alert_async(text):
@@ -787,26 +865,213 @@ def send_alert_async(text):
     threading.Thread(target=_send, daemon=True).start()
 
 
+def _supabase_headers(prefer=None):
+    hdrs = {"apikey": SUPABASE_KEY}
+    # Legacy JWT keys require Authorization: Bearer; new sb_secret_/sb_publishable_ keys
+    # must NOT be sent in Authorization: Bearer or Supabase rejects them with "Invalid JWT".
+    if SUPABASE_KEY and not SUPABASE_KEY.startswith(("sb_secret_", "sb_publishable_")):
+        hdrs["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    if prefer:
+        hdrs["Prefer"] = prefer
+    return hdrs
+
+
+def _http_request_json(url, payload, method="POST", extra_headers=None):
+    hdrs = dict(HEADERS)
+    hdrs["Content-Type"] = "application/json"
+    if extra_headers:
+        hdrs.update(extra_headers)
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _supabase_post_async(table, payload, prefer="resolution=ignore-duplicates,return=minimal", method="POST", query=""):
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        return
+    def _run():
+        try:
+            url = f"{SUPABASE_URL}/rest/v1/{table}{query}"
+            _http_request_json(url, payload, method=method, extra_headers=_supabase_headers(prefer))
+            with STATE_LOCK:
+                STATE["supabase_last_sync"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                STATE["supabase_last_error"] = None
+        except Exception as exc:
+            with STATE_LOCK:
+                STATE["supabase_last_error"] = f"{table}: {exc}"
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _supabase_fetch_all(path_query, page_size=1000, max_rows=50000):
+    hdrs = _supabase_headers()
+    out = []
+    offset = 0
+    sep = "&" if "?" in path_query else "?"
+    while offset < max_rows:
+        url = f"{SUPABASE_URL}/rest/v1/{path_query}{sep}limit={page_size}&offset={offset}"
+        rows = json.loads(http_get(url, extra_headers=hdrs))
+        if not isinstance(rows, list) or not rows:
+            break
+        out.extend(rows)
+        if len(rows) < page_size:
+            break
+        offset += page_size
+    return out
+
+
 def supabase_load():
     if not (SUPABASE_URL and SUPABASE_KEY):
         return
     try:
-        hdrs = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
-        offset = 0
-        page_size = 1000
-        while offset < 50000:
-            url = f"{SUPABASE_URL}/rest/v1/superchats?select=*&order=timestamp.asc&limit={page_size}&offset={offset}"
-            rows = json.loads(http_get(url, extra_headers=hdrs))
-            if not isinstance(rows, list) or not rows:
-                break
+        # 1. Manual overrides first so they apply on ingest
+        try:
+            ov_rows = _supabase_fetch_all("participant_overrides?select=*", max_rows=5000)
             with STATE_LOCK:
-                for item in rows:
-                    _ingest_item(item)
-            if len(rows) < page_size:
-                break
-            offset += page_size
+                for ov in ov_rows:
+                    if ov.get("superchat_id") and ov.get("participant"):
+                        STATE["overrides"][ov["superchat_id"]] = ov["participant"]
+        except Exception:
+            pass
+
+        # 2. All Super Chats (paginated)
+        sc_rows = _supabase_fetch_all("superchats?select=*&order=timestamp.asc", max_rows=50000)
+        with STATE_LOCK:
+            for item in sc_rows:
+                _ingest_item(item, from_db=True)
+
+        # 3. Last 24h channel telemetry (subscribers / likes / viewers)
+        try:
+            cutoff_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cm_rows = _supabase_fetch_all(f"channel_metrics?select=*&ts=gte.{cutoff_iso}&order=ts.asc", max_rows=3000)
+            if cm_rows:
+                hist = []
+                for r in cm_rows:
+                    ep = _parse_any_ts(r.get("ts"))
+                    if ep and r.get("subscribers"):
+                        hist.append({
+                            "t": int(ep),
+                            "count": int(r["subscribers"]),
+                            "likes": int(r["likes"]) if r.get("likes") is not None else None,
+                            "viewers": int(r["viewers"]) if r.get("viewers") is not None else None,
+                        })
+                if hist:
+                    with SUBS_LOCK:
+                        SUBS_STATE["history"] = hist[-2880:]
+                        SUBS_STATE["start_count"] = hist[0]["count"]
+                        last_h = hist[-1]
+                        if SUBS_STATE["count"] is None:
+                            SUBS_STATE["count"] = last_h["count"]
+                        if SUBS_STATE["likes"] is None and last_h.get("likes") is not None:
+                            SUBS_STATE["likes"] = last_h["likes"]
+                        peaks = [h["viewers"] for h in hist if h.get("viewers")]
+                        if peaks:
+                            SUBS_STATE["viewers_peak"] = max(peaks)
+        except Exception:
+            pass
+
+        # 4. Recent insults, memberships, gift rollups, gaps, streams, latest official cut
+        try:
+            ins_rows = _supabase_fetch_all("alofoke_insults?select=*&order=ts.desc", max_rows=200)
+            with STATE_LOCK:
+                for r in reversed(ins_rows):
+                    ep = _parse_any_ts(r.get("ts"))
+                    ts_s = datetime.datetime.fromtimestamp(ep, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if ep else ""
+                    record_insult(r.get("source", "Chat"), r.get("author", "Anónimo"), r.get("message", ""), r.get("term", ""), ts_s, persist=False, item_id=r.get("id"))
+        except Exception:
+            pass
+
+        try:
+            mem_rows = _supabase_fetch_all("memberships?select=*&order=ts.desc", max_rows=200)
+            with STATE_LOCK:
+                for r in reversed(mem_rows):
+                    mid = r.get("id")
+                    if not mid or mid in STATE["seen_member_ids"]:
+                        continue
+                    STATE["seen_member_ids"].add(mid)
+                    ep = _parse_any_ts(r.get("ts"))
+                    ts_s = datetime.datetime.fromtimestamp(ep, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if ep else ""
+                    cnt = int(r.get("count") or 1)
+                    if r.get("type") == "Regalo":
+                        STATE["gifted_memberships_total"] += cnt
+                    else:
+                        STATE["memberships_total"] += cnt
+                    STATE["memberships_recent"].append({
+                        "timestamp": ts_s, "type": r.get("type", "Membresía"), "author": r.get("author", "Anónimo"), "text": r.get("text", ""),
+                    })
+                STATE["memberships_recent"] = STATE["memberships_recent"][-60:]
+        except Exception:
+            pass
+
+        try:
+            gr_rows = _supabase_fetch_all("gift_rollups?select=*&order=bucket_hour.desc", max_rows=2000)
+            with STATE_LOCK:
+                for r in gr_rows:
+                    bh = r.get("bucket_hour")
+                    gf = r.get("gift")
+                    ct = int(r.get("count") or 0)
+                    if bh and gf and ct > 0:
+                        key = (bh, gf)
+                        if key not in STATE["gifts_hourly"]:
+                            STATE["gifts_hourly"][key] = ct
+                            STATE["gifts_by_type"][gf] = STATE["gifts_by_type"].get(gf, 0) + ct
+                            STATE["gifts_total"] += ct
+        except Exception:
+            pass
+
+        try:
+            gp_rows = _supabase_fetch_all("stream_gaps?select=*&order=started_at.desc", max_rows=50)
+            with STATE_LOCK:
+                STATE["gaps"] = [
+                    {
+                        "video_id": r.get("video_id"),
+                        "started_at": r.get("started_at"),
+                        "ended_at": r.get("ended_at"),
+                        "duration_sec": int(r.get("duration_sec") or 0),
+                        "reason": r.get("reason", ""),
+                    }
+                    for r in reversed(gp_rows)
+                ]
+        except Exception:
+            pass
+
+        try:
+            st_rows = _supabase_fetch_all("streams?select=*&order=first_seen.asc", max_rows=100)
+            with STATE_LOCK:
+                STATE["stream_history"] = [
+                    {
+                        "video_id": r.get("video_id"),
+                        "title": r.get("title"),
+                        "detected_at": r.get("first_seen"),
+                        "last_seen": r.get("last_seen"),
+                        "started_at": r.get("started_at"),
+                        "replay_backfilled": bool(r.get("replay_backfilled")),
+                        "replay_sc_added": int(r.get("replay_sc_added") or 0),
+                    }
+                    for r in st_rows if r.get("video_id")
+                ]
+        except Exception:
+            pass
+
+        try:
+            oc_rows = _supabase_fetch_all("official_cuts?select=*&order=fetched_at.desc", max_rows=1)
+            if oc_rows:
+                oc = oc_rows[0]
+                data_pts = oc.get("data") or {}
+                with OFFICIAL_LOCK:
+                    if not OFFICIAL_STATE["points"] and data_pts:
+                        OFFICIAL_STATE["cut_id"] = oc.get("cut_id")
+                        OFFICIAL_STATE["cut_title"] = oc.get("cut_title")
+                        OFFICIAL_STATE["total_pts"] = int(oc.get("total_pts") or 0)
+                        OFFICIAL_STATE["points"] = data_pts
+                        OFFICIAL_STATE["fetched_at"] = oc.get("fetched_at")
+        except Exception:
+            pass
+
         with STATE_LOCK:
             STATE["supabase_loaded"] = True
+            STATE["supabase_last_sync"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
             STATE["supabase_last_error"] = None
     except Exception as exc:
         with STATE_LOCK:
@@ -814,22 +1079,26 @@ def supabase_load():
 
 
 def supabase_save_async(item):
+    payload = {k: item.get(k) for k in ("id", "timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "participant", "match_reason", "message", "source")}
+    if not payload.get("source"):
+        payload["source"] = "chat"
+    _supabase_post_async("superchats", payload, prefer="resolution=ignore-duplicates,return=minimal")
+
+
+def flush_gift_rollups():
     if not (SUPABASE_URL and SUPABASE_KEY):
         return
-    def _save():
-        try:
-            url = f"{SUPABASE_URL}/rest/v1/superchats"
-            hdrs = {
-                "apikey": SUPABASE_KEY,
-                "Authorization": f"Bearer {SUPABASE_KEY}",
-                "Prefer": "resolution=ignore-duplicates,return=minimal",
-            }
-            payload = {k: item.get(k) for k in ("id", "timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "participant", "match_reason", "message")}
-            http_post_json(url, payload, extra_headers=hdrs)
-        except Exception as exc:
-            with STATE_LOCK:
-                STATE["supabase_last_error"] = str(exc)
-    threading.Thread(target=_save, daemon=True).start()
+    with STATE_LOCK:
+        dirty = list(STATE["gifts_dirty"])
+        if not dirty:
+            return
+        STATE["gifts_dirty"].clear()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        batch = [
+            {"bucket_hour": bh, "gift": gf, "count": STATE["gifts_hourly"].get((bh, gf), 0), "updated_at": now_iso}
+            for bh, gf in dirty
+        ]
+    _supabase_post_async("gift_rollups", batch, prefer="resolution=merge-duplicates,return=minimal")
 
 
 def _parse_ts(ts_str):
@@ -839,7 +1108,7 @@ def _parse_ts(ts_str):
         return time.time()
 
 
-def _ingest_item(item):
+def _ingest_item(item, from_db=False):
     sid = item.get("id")
     if not sid or sid in STATE["seen_ids"]:
         return False
@@ -847,18 +1116,24 @@ def _ingest_item(item):
     if val > 0:
         item["amount_val"] = val
         item["currency"] = curr
-    p_name, p_reason = classify_participant(item.get("message", ""))
-    item["participant"] = p_name
-    item["match_reason"] = p_reason
+    if sid in STATE["overrides"]:
+        item["participant"] = STATE["overrides"][sid]
+        item["match_reason"] = "manual"
+    else:
+        p_name, p_reason = classify_participant(item.get("message", ""))
+        item["participant"] = p_name
+        item["match_reason"] = p_reason
+    if not item.get("source"):
+        item["source"] = "seed" if not from_db else "db"
     STATE["seen_ids"].add(sid)
     STATE["superchats"].append(item)
     ins_term = detect_alofoke_insult(item.get("message", ""))
     if ins_term:
-        record_insult("SuperChat", item.get("author", ""), item.get("message", ""), ins_term, item.get("timestamp"))
+        record_insult("SuperChat", item.get("author", ""), item.get("message", ""), ins_term, item.get("timestamp"), persist=not from_db)
     return True
 
 
-def _load_jsonl(path):
+def _load_jsonl(path, source_tag="seed"):
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8") as f:
@@ -867,17 +1142,21 @@ def _load_jsonl(path):
             if not line:
                 continue
             try:
-                _ingest_item(json.loads(line))
+                it = json.loads(line)
+                if not it.get("source"):
+                    it["source"] = source_tag
+                _ingest_item(it, from_db=(source_tag == "seed"))
             except json.JSONDecodeError:
                 pass
 
 
 def load_existing():
     os.makedirs(DATA_DIR, exist_ok=True)
-    with STATE_LOCK:
-        _load_jsonl(SEED_FILE)
-        _load_jsonl(LOG_FILE)
+    # Load Supabase overrides & persisted rows first, then local seed/log (deduped by id)
     supabase_load()
+    with STATE_LOCK:
+        _load_jsonl(SEED_FILE, source_tag="seed")
+        _load_jsonl(LOG_FILE, source_tag="chat")
     # Record initial leader without firing historical alerts
     st = build_stats()
     if st["leaderboard"] and st["leaderboard"][0]["usd"] > 0:
@@ -890,6 +1169,34 @@ def append_superchat(item):
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
     supabase_save_async(item)
+
+
+def apply_manual_override(sc_id, participant, note=""):
+    valid = set(PARTICIPANT_NAMES) | {"Sin asignar"}
+    if participant not in valid:
+        raise ValueError(f"Participante inválido: {participant}")
+    found = False
+    with STATE_LOCK:
+        STATE["overrides"][sc_id] = participant
+        for s in STATE["superchats"]:
+            if s.get("id") == sc_id:
+                s["participant"] = participant
+                s["match_reason"] = "manual"
+                found = True
+                break
+    _supabase_post_async(
+        "participant_overrides",
+        {"superchat_id": sc_id, "participant": participant, "note": note[:240], "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+    _supabase_post_async(
+        "superchats",
+        {"participant": participant, "match_reason": "manual"},
+        prefer="return=minimal",
+        method="PATCH",
+        query=f"?id=eq.{urllib.parse.quote(sc_id, safe='')}",
+    )
+    return found
 
 
 def check_live_alerts_and_spikes(entry, usd_eq):
@@ -940,6 +1247,8 @@ def check_live_alerts_and_spikes(entry, usd_eq):
                 STATE["spikes"].append(spike_obj)
                 if len(STATE["spikes"]) > 40:
                     STATE["spikes"] = STATE["spikes"][-40:]
+                STATE["events"].append({"timestamp": entry["timestamp"], "kind": "spike", "text": f"{p}: {trigger}"})
+                STATE["events"] = STATE["events"][-60:]
                 send_alert_async(f"[PICO DETECTADO] {p}: {trigger}")
 
         # Leader change / OUT overtaking alert
@@ -955,7 +1264,10 @@ def check_live_alerts_and_spikes(entry, usd_eq):
             prev_leader = STATE["last_leader"]
             if prev_leader and new_leader != prev_leader and totals[new_leader] > 0:
                 STATE["last_leader"] = new_leader
-                send_alert_async(f"[CAMBIO DE LÍDER] {new_leader} (${totals[new_leader]:.2f}) superó a {prev_leader}!")
+                msg_e = f"{new_leader} (${totals[new_leader]:.2f}) superó a {prev_leader}"
+                STATE["events"].append({"timestamp": entry["timestamp"], "kind": "leader", "text": msg_e})
+                STATE["events"] = STATE["events"][-60:]
+                send_alert_async(f"[CAMBIO DE LÍDER] {msg_e}!")
             elif not prev_leader:
                 STATE["last_leader"] = new_leader
 
@@ -1011,9 +1323,40 @@ def _parse_abbreviated_count(txt):
     return int(round(val))
 
 
+def fetch_stream_meta(video_id):
+    """Fetch live title (tracks DIA 29 -> DIA 30), likes, marathon startTimestamp, and viewers if exposed."""
+    if not video_id:
+        return {}
+    meta = {}
+    try:
+        html = http_get(f"https://www.youtube.com/watch?v={video_id}", extra_headers={"Accept-Language": "en-US,en;q=0.9"})
+        t_m = re.search(r'"title":\{"simpleText":"([^"]+)"\}', html)
+        if not t_m:
+            t_m = re.search(r'<title>(.*?)(?:\s*-\s*YouTube)?</title>', html)
+        if t_m:
+            meta["title"] = t_m.group(1).replace("\\u0026", "&").strip()
+        lk_m = re.search(r'"likeCount":"?(\d+)"?', html)
+        if lk_m:
+            meta["likes"] = int(lk_m.group(1))
+        st_m = re.search(r'"startTimestamp":"([^"]+)"', html)
+        if st_m:
+            meta["marathon_start"] = st_m.group(1)
+        vw_m = re.search(r'"concurrentViewers":"?(\d+)"?', html)
+        if vw_m:
+            meta["viewers"] = int(vw_m.group(1))
+    except Exception:
+        pass
+    return meta
+
+
 def fetch_channel_subscribers():
     with SUBS_LOCK:
         cid = SUBS_STATE["channel_id"] or CHANNEL_ID
+        need_meta = (time.time() - SUBS_STATE["last_meta_ts"]) >= 60 or not SUBS_STATE["stream_title"]
+        last_persist_ts = SUBS_STATE["last_persist_ts"]
+    with STATE_LOCK:
+        vid = STATE["video_id"] or FALLBACK_VIDEO_ID
+
     now_ts = time.time()
     now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     result = None
@@ -1080,7 +1423,27 @@ def fetch_channel_subscribers():
         except Exception as exc:
             last_err = f"youtube: {exc}"
 
+    meta = fetch_stream_meta(vid) if need_meta else {}
+    persist_row = None
+    stream_title_changed = None
+
     with SUBS_LOCK:
+        if meta:
+            SUBS_STATE["last_meta_ts"] = now_ts
+            if meta.get("title"):
+                if SUBS_STATE["stream_title"] and SUBS_STATE["stream_title"] != meta["title"]:
+                    stream_title_changed = meta["title"]
+                SUBS_STATE["stream_title"] = meta["title"]
+            if meta.get("likes") is not None:
+                SUBS_STATE["likes"] = meta["likes"]
+            if meta.get("marathon_start"):
+                SUBS_STATE["marathon_start"] = meta["marathon_start"]
+            if meta.get("viewers") is not None:
+                SUBS_STATE["viewers"] = meta["viewers"]
+                prev_pk = SUBS_STATE["viewers_peak"] or 0
+                if meta["viewers"] > prev_pk:
+                    SUBS_STATE["viewers_peak"] = meta["viewers"]
+
         if result:
             SUBS_STATE["count"] = result["count"]
             SUBS_STATE["api_count"] = result["api_count"]
@@ -1094,12 +1457,53 @@ def fetch_channel_subscribers():
                 SUBS_STATE["start_count"] = result["count"]
             SUBS_STATE["delta"] = result["count"] - SUBS_STATE["start_count"]
             hist = SUBS_STATE["history"]
-            if not hist or (now_ts - hist[-1]["t"]) >= 12:
-                hist.append({"t": int(now_ts), "count": result["count"]})
-                if len(hist) > 60:
-                    SUBS_STATE["history"] = hist[-60:]
+            if not hist or (now_ts - hist[-1]["t"]) >= 25:
+                hist.append({
+                    "t": int(now_ts),
+                    "count": result["count"],
+                    "likes": SUBS_STATE["likes"],
+                    "viewers": SUBS_STATE["viewers"],
+                })
+                if len(hist) > 2880:
+                    SUBS_STATE["history"] = hist[-2880:]
+            if (now_ts - last_persist_ts) >= 60:
+                SUBS_STATE["last_persist_ts"] = now_ts
+                persist_row = {
+                    "ts": datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).isoformat(),
+                    "video_id": vid,
+                    "subscribers": result["count"],
+                    "api_subscribers": result["api_count"],
+                    "viewers": SUBS_STATE["viewers"],
+                    "likes": SUBS_STATE["likes"],
+                    "views": result["views"],
+                    "videos": result["videos"],
+                    "source": result["source"],
+                }
         else:
             SUBS_STATE["error"] = last_err or "Sin datos de suscriptores"
+
+    if meta.get("title"):
+        with STATE_LOCK:
+            STATE["title"] = meta["title"]
+            if stream_title_changed:
+                STATE["events"].append({
+                    "timestamp": now_str, "kind": "day", "text": f"Título actualizado: {stream_title_changed}",
+                })
+                STATE["events"] = STATE["events"][-60:]
+        _supabase_post_async(
+            "streams",
+            {
+                "video_id": vid,
+                "title": meta["title"],
+                "last_seen": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "started_at": meta.get("marathon_start"),
+            },
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+
+    if persist_row:
+        _supabase_post_async("channel_metrics", persist_row, prefer="return=minimal")
+    flush_gift_rollups()
 
 
 def subscriber_loop():
@@ -1109,7 +1513,99 @@ def subscriber_loop():
         except Exception as exc:
             with SUBS_LOCK:
                 SUBS_STATE["error"] = str(exc)
-        time.sleep(15)
+        time.sleep(20)
+
+
+def backfill_replay(video_id, max_pages=40):
+    """Attempt to recover historical Super Chats from a finished stream's live_chat_replay."""
+    if not video_id:
+        return {"ok": False, "video_id": video_id, "added": 0, "reason": "Sin video_id"}
+    try:
+        rh = http_get(f"https://www.youtube.com/live_chat_replay?v={video_id}")
+        key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', rh)
+        ver_m = re.search(r'"clientVersion":"([^"]+)"', rh)
+        cont_m = re.search(r'"continuation":"([^"]+)"', rh)
+        if not key_m or not cont_m:
+            res = {"ok": False, "video_id": video_id, "added": 0, "reason": "Replay no disponible aún"}
+            with STATE_LOCK:
+                STATE["backfill_status"] = res
+            return res
+        key = key_m.group(1)
+        ver = ver_m.group(1) if ver_m else "2.20261217.11.00"
+        cont = cont_m.group(1)
+        added = 0
+        for _ in range(max_pages):
+            resp = http_post_json(
+                f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay?key={key}",
+                {"context": {"client": {"clientName": "WEB", "clientVersion": ver}}, "continuation": cont},
+            )
+            lcc = resp.get("continuationContents", {}).get("liveChatContinuation", {})
+            actions = lcc.get("actions", [])
+            for act in actions:
+                r_wrap = act.get("replayChatItemAction", {})
+                sub_acts = r_wrap.get("actions", []) if r_wrap else [act]
+                for sa in sub_acts:
+                    it = sa.get("addChatItemAction", {}).get("item", {})
+                    pm = it.get("liveChatPaidMessageRenderer")
+                    if pm and _record_paid_item(pm, "SuperChat", video_id, from_ticker=False, source_override="replay"):
+                        added += 1
+                    ps = it.get("liveChatPaidStickerRenderer")
+                    if ps and _record_paid_item(ps, "SuperSticker", video_id, from_ticker=False, source_override="replay"):
+                        added += 1
+            conts = lcc.get("continuations", [])
+            if not conts:
+                break
+            c0 = conts[0]
+            cd = c0.get("liveChatReplayContinuationData") or c0.get("timedContinuationData") or {}
+            next_c = cd.get("continuation")
+            if not next_c or next_c == cont:
+                break
+            cont = next_c
+            time.sleep(0.4)
+        res = {"ok": True, "video_id": video_id, "added": added, "reason": "Completado"}
+        with STATE_LOCK:
+            STATE["backfill_status"] = res
+            STATE["replay_superchats"] += added
+        _supabase_post_async(
+            "streams",
+            {"video_id": video_id, "replay_backfilled": True, "replay_sc_added": added, "last_seen": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+        return res
+    except Exception as exc:
+        res = {"ok": False, "video_id": video_id, "added": 0, "reason": str(exc)[:180]}
+        with STATE_LOCK:
+            STATE["backfill_status"] = res
+        return res
+
+
+def digest_loop():
+    """Optional hourly executive summary to Telegram/Discord when webhooks are configured."""
+    if not HOURLY_DIGEST:
+        return
+    time.sleep(3600)
+    while True:
+        try:
+            if DISCORD_WEBHOOK_URL or (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+                st1 = build_stats(window="1h")
+                stA = build_stats(window="24h")
+                top5 = "\n".join(
+                    f"{i+1}. {r['participant']}: ${r['usd']:.2f} ({r['count']} SC)"
+                    for i, r in enumerate(st1["leaderboard"][:5]) if r["usd"] > 0
+                ) or "Sin SC asignados en la última hora."
+                sub = stA["subscribers"]
+                sub_line = f"{sub['count']:,} (Δ1h {sub['delta_1h']:+,})" if sub.get("count") and sub.get("delta_1h") is not None else (f"{sub['count']:,}" if sub.get("count") else "—")
+                msg = (
+                    f"[RESUMEN 1H] {st1['title']}\n"
+                    f"Última hora: ${st1['total_usd_equiv']:.2f} ({st1['total_superchats']} SC) | 24h: ${stA['total_usd_equiv']:.2f}\n"
+                    f"Suscriptores: {sub_line}\n"
+                    f"Insultos Alofoke: {stA['alofoke_insults']['total']}\n"
+                    f"Top 5 (1h):\n{top5}"
+                )
+                send_alert_async(msg)
+        except Exception:
+            pass
+        time.sleep(3600)
 
 
 def get_chat_init(video_id):
@@ -1187,7 +1683,7 @@ def _ts_from_usec(usec_val):
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _record_paid_item(r, sc_type, vid, from_ticker=False):
+def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
     if not r:
         return False
     sid = r.get("id")
@@ -1213,6 +1709,7 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False):
     usd_eq, _ = convert_to_usd(val, curr)
     participant, match_reason = classify_participant(msg)
     ts_str = _ts_from_usec(r.get("timestampUsec"))
+    src_tag = source_override or ("ticker" if from_ticker else "chat")
 
     entry = {
         "id": sid,
@@ -1226,11 +1723,14 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False):
         "participant": participant,
         "match_reason": match_reason,
         "message": msg if msg else (sticker_note or ""),
-        "source": "ticker" if from_ticker else "chat",
+        "source": src_tag,
     }
     with STATE_LOCK:
         if sid in STATE["seen_ids"]:
             return False
+        if sid in STATE["overrides"]:
+            entry["participant"] = STATE["overrides"][sid]
+            entry["match_reason"] = "manual"
         STATE["seen_ids"].add(sid)
         STATE["superchats"].append(entry)
         if from_ticker:
@@ -1239,7 +1739,7 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False):
         if ins_term:
             record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
     append_superchat(entry)
-    if not from_ticker:
+    if not from_ticker and source_override != "replay":
         check_live_alerts_and_spikes(entry, usd_eq)
     return True
 
@@ -1256,18 +1756,31 @@ def tracker_loop():
             refresh_official_cut(force=False)
             vid, title, is_live = discover_live()
             last_discover_ts = time.time()
+            prev_vid = None
             with STATE_LOCK:
                 if vid and STATE["video_id"] != vid:
-                    STATE["stream_history"].append({
-                        "video_id": vid,
-                        "detected_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    })
-                    if len(STATE["stream_history"]) > 20:
-                        STATE["stream_history"] = STATE["stream_history"][-20:]
+                    prev_vid = STATE["video_id"]
+                    if not any(x.get("video_id") == vid for x in STATE["stream_history"]):
+                        STATE["stream_history"].append({
+                            "video_id": vid,
+                            "title": title,
+                            "detected_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                        })
+                        if len(STATE["stream_history"]) > 40:
+                            STATE["stream_history"] = STATE["stream_history"][-40:]
                 STATE["video_id"] = vid
-                STATE["title"] = title
+                if not STATE["title"] or STATE["title"].startswith("La Casa de Alofoke 3 (En"):
+                    STATE["title"] = title
                 STATE["is_live"] = is_live
                 STATE["last_error"] = None
+            if vid:
+                _supabase_post_async(
+                    "streams",
+                    {"video_id": vid, "title": STATE["title"], "last_seen": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+                    prefer="resolution=merge-duplicates,return=minimal",
+                )
+            if prev_vid and prev_vid != vid:
+                threading.Thread(target=backfill_replay, args=(prev_vid,), daemon=True).start()
 
             if not vid or not is_live:
                 time.sleep(30)
@@ -1283,7 +1796,7 @@ def tracker_loop():
                 STATE["chat_mode"] = chat_mode
 
             while True:
-                # Periodically check if channel switched to a new stream (e.g. Día 29 -> Día 30)
+                # Periodically check if channel switched to a new stream
                 if (time.time() - last_discover_ts) > 240:
                     last_discover_ts = time.time()
                     new_vid, _, new_live = discover_live()
@@ -1303,10 +1816,30 @@ def tracker_loop():
                 )
                 lcc = resp.get("continuationContents", {}).get("liveChatContinuation", {})
                 actions = lcc.get("actions", [])
+                now_ep = time.time()
+                now_utc = datetime.datetime.fromtimestamp(now_ep, tz=datetime.timezone.utc)
+                now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+                bucket_hour = now_utc.strftime("%Y-%m-%d %H:00")
+                gap_to_save = None
 
                 with STATE_LOCK:
-                    STATE["last_poll"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                    prev_ep = STATE["last_poll_epoch"]
+                    if prev_ep > 0 and (now_ep - prev_ep) > 60:
+                        dur = int(now_ep - prev_ep)
+                        gap_to_save = {
+                            "video_id": vid,
+                            "started_at": datetime.datetime.fromtimestamp(prev_ep, tz=datetime.timezone.utc).isoformat(),
+                            "ended_at": now_utc.isoformat(),
+                            "duration_sec": dur,
+                            "reason": STATE["last_error"] or "poll_gap",
+                        }
+                        STATE["gaps"].append(gap_to_save)
+                        STATE["gaps"] = STATE["gaps"][-60:]
+                    STATE["last_poll_epoch"] = now_ep
+                    STATE["last_poll"] = now_str
                     STATE["total_chat_actions"] += len(actions)
+                if gap_to_save:
+                    _supabase_post_async("stream_gaps", gap_to_save, prefer="return=minimal")
 
                 for act in actions:
                     # 0. Pinned Super Chat / Super Sticker ticker (recovers active paid items on start/reconnect!)
@@ -1354,7 +1887,7 @@ def tracker_loop():
                                             STATE["chat_mentions"][cp]["support"] += 1
                         continue
 
-                    # 1b. YouTube Live Gifts / Jewels (tracked separately — no USD price exposed in payload)
+                    # 1b. YouTube Live Gifts / Jewels (hourly rollup in Supabase — keeps DB tiny!)
                     gift_vm = item.get("giftMessageViewModel")
                     if gift_vm:
                         gid = gift_vm.get("id")
@@ -1367,8 +1900,11 @@ def tracker_loop():
                                     g_name = re.sub(r"^sent\s+", "", g_text, flags=re.I).strip() or g_text
                                     STATE["gifts_total"] += 1
                                     STATE["gifts_by_type"][g_name] = STATE["gifts_by_type"].get(g_name, 0) + 1
+                                    gkey = (bucket_hour, g_name)
+                                    STATE["gifts_hourly"][gkey] = STATE["gifts_hourly"].get(gkey, 0) + 1
+                                    STATE["gifts_dirty"].add(gkey)
                                     STATE["gifts_recent"].append({
-                                        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                                        "timestamp": now_str,
                                         "author": g_author,
                                         "gift": g_name,
                                     })
@@ -1383,6 +1919,7 @@ def tracker_loop():
                         mr = mem_r or gift_r
                         mid = mr.get("id")
                         if mid:
+                            mem_save = None
                             with STATE_LOCK:
                                 if mid in STATE["seen_member_ids"]:
                                     continue
@@ -1398,16 +1935,17 @@ def tracker_loop():
                                 else:
                                     m_author = _extract_runs_text(mem_r.get("authorName")) or "Anónimo"
                                     m_text = _extract_runs_text(mem_r.get("headerSubtext")) or _extract_runs_text(mem_r.get("message")) or "Nueva membresía"
+                                    gift_cnt = 1
                                     STATE["memberships_total"] += 1
                                     m_type = "Membresía"
                                 STATE["memberships_recent"].append({
-                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                                    "type": m_type,
-                                    "author": m_author,
-                                    "text": m_text,
+                                    "timestamp": now_str, "type": m_type, "author": m_author, "text": m_text,
                                 })
-                                if len(STATE["memberships_recent"]) > 40:
-                                    STATE["memberships_recent"] = STATE["memberships_recent"][-40:]
+                                if len(STATE["memberships_recent"]) > 60:
+                                    STATE["memberships_recent"] = STATE["memberships_recent"][-60:]
+                                mem_save = {"id": mid, "ts": now_utc.isoformat(), "type": m_type, "author": m_author, "text": m_text[:500], "count": gift_cnt}
+                            if mem_save:
+                                _supabase_post_async("memberships", mem_save, prefer="resolution=ignore-duplicates,return=minimal")
                         continue
 
                     # 3. Super Chats & Super Stickers
@@ -1439,11 +1977,119 @@ def tracker_loop():
             time.sleep(20 if "429" in str(exc) else 10)
 
 
-def build_stats():
+def _downsample(points, max_pts=90):
+    if len(points) <= max_pts:
+        return points
+    step = len(points) / float(max_pts)
+    out = [points[int(i * step)] for i in range(max_pts - 1)]
+    out.append(points[-1])
+    return out
+
+
+def _compute_subs_snapshot():
+    now_ep = time.time()
+    with SUBS_LOCK:
+        hist = list(SUBS_STATE["history"])
+        cur = SUBS_STATE["count"]
+        cur_likes = SUBS_STATE["likes"]
+        start_c = SUBS_STATE["start_count"]
+        m_start = SUBS_STATE["marathon_start"]
+        delta_1h = None
+        delta_24h = None
+        subs_per_hour = None
+        likes_delta_1h = None
+        likes_per_hour = None
+        if cur is not None and hist:
+            h1 = [p for p in hist if p["t"] <= now_ep - 3300]
+            ref_1h = h1[-1] if h1 else (hist[0] if (now_ep - hist[0]["t"]) >= 180 else None)
+            if ref_1h:
+                dt_h = max((now_ep - ref_1h["t"]) / 3600.0, 0.05)
+                d_val = cur - ref_1h["count"]
+                if ref_1h in h1:
+                    delta_1h = d_val
+                subs_per_hour = int(round(d_val / dt_h))
+                if cur_likes is not None and ref_1h.get("likes") is not None:
+                    dl_val = cur_likes - ref_1h["likes"]
+                    if ref_1h in h1:
+                        likes_delta_1h = dl_val
+                    likes_per_hour = int(round(dl_val / dt_h))
+            h24 = [p for p in hist if p["t"] >= now_ep - 86400]
+            if h24 and (now_ep - h24[0]["t"]) >= 300:
+                delta_24h = cur - h24[0]["count"]
+
+        marathon_hours = None
+        marathon_day = None
+        if m_start:
+            ms_ep = _parse_any_ts(m_start)
+            if ms_ep:
+                marathon_hours = round((now_ep - ms_ep) / 3600.0, 1)
+                marathon_day = int(marathon_hours // 24) + 1
+
+        next_milestone = None
+        eta_hours = None
+        if cur and subs_per_hour:
+            if subs_per_hour > 0:
+                next_milestone = ((cur // 100_000) + 1) * 100_000
+                eta_hours = round((next_milestone - cur) / float(subs_per_hour), 1)
+            elif subs_per_hour < 0:
+                next_milestone = (cur // 100_000) * 100_000
+                eta_hours = round((cur - next_milestone) / float(abs(subs_per_hour)), 1)
+
+        return {
+            "channel_id": SUBS_STATE["channel_id"],
+            "count": cur,
+            "api_count": SUBS_STATE["api_count"],
+            "start_count": start_c,
+            "delta": SUBS_STATE["delta"],
+            "delta_1h": delta_1h,
+            "delta_24h": delta_24h,
+            "subs_per_hour": subs_per_hour,
+            "next_milestone": next_milestone,
+            "milestone_eta_hours": eta_hours,
+            "views": SUBS_STATE["views"],
+            "videos": SUBS_STATE["videos"],
+            "likes": cur_likes,
+            "likes_delta_1h": likes_delta_1h,
+            "likes_per_hour": likes_per_hour,
+            "viewers": SUBS_STATE["viewers"],
+            "viewers_peak": SUBS_STATE["viewers_peak"],
+            "marathon_start": m_start,
+            "marathon_hours": marathon_hours,
+            "marathon_day": marathon_day,
+            "source": SUBS_STATE["source"],
+            "is_estimate": SUBS_STATE["is_estimate"],
+            "updated_at": SUBS_STATE["updated_at"],
+            "error": SUBS_STATE["error"],
+            "history": _downsample(hist, 90),
+        }
+
+
+def build_stats(window="all", video_id=None):
+    window = (window or "all").lower()
+    if window not in ("1h", "6h", "24h", "today", "all"):
+        window = "all"
+    now_ep = time.time()
+    cutoff_ep = None
+    window_hours = None
+    if window == "1h":
+        cutoff_ep = now_ep - 3600
+        window_hours = 1.0
+    elif window == "6h":
+        cutoff_ep = now_ep - 21600
+        window_hours = 6.0
+    elif window == "24h":
+        cutoff_ep = now_ep - 86400
+        window_hours = 24.0
+    elif window == "today":
+        now_rd = datetime.datetime.fromtimestamp(now_ep, tz=RD_TZ)
+        start_rd = now_rd.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff_ep = start_rd.timestamp()
+        window_hours = max((now_ep - cutoff_ep) / 3600.0, 0.1)
+
     with FX_LOCK:
         fx_source = FX_STATE["source"]
         fx_updated = FX_STATE["updated_at"]
-        fx_rates_preview = {k: round(FX_STATE["rates"][k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP") if k in FX_STATE["rates"]}
+        fx_rates_preview = {k: round(FX_STATE["rates"][k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP", "ARS", "AED") if k in FX_STATE["rates"]}
 
     with OFFICIAL_LOCK:
         off_title = OFFICIAL_STATE["cut_title"]
@@ -1452,24 +2098,41 @@ def build_stats():
         off_pts = dict(OFFICIAL_STATE["points"])
         off_total = OFFICIAL_STATE["total_pts"]
 
-    with SUBS_LOCK:
-        subs_snapshot = {
-            "channel_id": SUBS_STATE["channel_id"],
-            "count": SUBS_STATE["count"],
-            "api_count": SUBS_STATE["api_count"],
-            "start_count": SUBS_STATE["start_count"],
-            "delta": SUBS_STATE["delta"],
-            "views": SUBS_STATE["views"],
-            "videos": SUBS_STATE["videos"],
-            "source": SUBS_STATE["source"],
-            "is_estimate": SUBS_STATE["is_estimate"],
-            "updated_at": SUBS_STATE["updated_at"],
-            "error": SUBS_STATE["error"],
-            "history": list(SUBS_STATE["history"][-40:]),
-        }
+    subs_snapshot = _compute_subs_snapshot()
 
     with STATE_LOCK:
-        scs = list(STATE["superchats"])
+        all_scs = list(STATE["superchats"])
+        # Filter by window / video_id
+        scs = []
+        for s in all_scs:
+            if video_id and s.get("video_id") != video_id:
+                continue
+            if cutoff_ep is not None and _parse_ts(s.get("timestamp", "")) < cutoff_ep:
+                continue
+            scs.append(s)
+
+        # Daily rollup (RD timezone UTC-4) across ALL persisted Super Chats
+        daily_map = {}
+        for s in all_scs:
+            ep = _parse_ts(s.get("timestamp", ""))
+            d_key = datetime.datetime.fromtimestamp(ep, tz=RD_TZ).strftime("%Y-%m-%d")
+            eq, _ = convert_to_usd(float(s.get("amount_val", 0.0)), (s.get("currency") or "USD").upper())
+            db = daily_map.setdefault(d_key, {"date": d_key, "usd": 0.0, "count": 0, "by_p": {}})
+            db["usd"] = round(db["usd"] + eq, 2)
+            db["count"] += 1
+            pn = s.get("participant", "Sin asignar")
+            if pn != "Sin asignar":
+                db["by_p"][pn] = round(db["by_p"].get(pn, 0.0) + eq, 2)
+        daily_summary = []
+        for dk in sorted(daily_map.keys(), reverse=True)[:14]:
+            db = daily_map[dk]
+            leader_p = max(db["by_p"], key=db["by_p"].get) if db["by_p"] else "—"
+            leader_u = db["by_p"].get(leader_p, 0.0) if leader_p != "—" else 0.0
+            daily_summary.append({
+                "date": dk, "usd": db["usd"], "count": db["count"],
+                "leader": leader_p, "leader_usd": leader_u,
+            })
+
         totals_by_currency = {}
         currency_usd_equiv = {}
         total_usd_equiv = 0.0
@@ -1477,13 +2140,15 @@ def build_stats():
         hourly_map = {}
         reason_counts = {}
         unassigned_recent = []
+        msg_dups = {}
         by_participant = {
-            name: {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "donors": {}}
+            name: {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {}, "donors": {}}
             for name in PARTICIPANT_NAMES
         }
-        unassigned = {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "donors": {}}
+        unassigned = {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {}, "donors": {}}
         global_donors = {}
         enriched_recent = []
+        timestamps_in_win = []
 
         for s in scs:
             p = s.get("participant", "Sin asignar")
@@ -1491,14 +2156,25 @@ def build_stats():
             c = (s.get("currency") or "USD").upper()
             v = float(s.get("amount_val", 0.0))
             ts = s.get("timestamp", "")
+            msg = s.get("message", "") or ""
+            ep = _parse_ts(ts)
+            timestamps_in_win.append(ep)
             usd_eq, fx_rate = convert_to_usd(v, c)
             reason = s.get("match_reason", "") or "sin_nombre"
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
             if p == "Sin asignar":
                 unassigned_recent.append({
-                    "timestamp": ts, "author": author, "amount_text": s.get("amount_text", ""),
-                    "usd_equiv": usd_eq, "reason": reason, "message": s.get("message", ""),
+                    "id": s.get("id"), "timestamp": ts, "author": author, "amount_text": s.get("amount_text", ""),
+                    "usd_equiv": usd_eq, "reason": reason, "message": msg,
                 })
+
+            # Duplicate identical message detector (coordinated bursts / spam)
+            norm_m = re.sub(r"[^a-z0-9]+", " ", strip_accents(msg.lower())).strip()
+            if len(norm_m) >= 14:
+                md = msg_dups.setdefault(norm_m, {"msg": msg[:90], "count": 0, "authors": set(), "usd": 0.0, "participant": p})
+                md["count"] += 1
+                md["authors"].add(author)
+                md["usd"] = round(md["usd"] + usd_eq, 2)
 
             totals_by_currency[c] = round(totals_by_currency.get(c, 0.0) + v, 2)
             currency_usd_equiv[c] = round(currency_usd_equiv.get(c, 0.0) + usd_eq, 2)
@@ -1516,6 +2192,7 @@ def build_stats():
             bucket["count"] += 1
             bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
             bucket["currencies"][c] = round(bucket["currencies"].get(c, 0.0) + v, 2)
+            bucket["curr_usd"][c] = round(bucket["curr_usd"].get(c, 0.0) + usd_eq, 2)
             if c != "USD":
                 bucket["other"][c] = round(bucket["other"].get(c, 0.0) + v, 2)
 
@@ -1546,6 +2223,16 @@ def build_stats():
             ]
 
         total_usd_all = round(total_usd_equiv, 2)
+        if window_hours is None:
+            if len(timestamps_in_win) >= 2:
+                span_h = max((max(timestamps_in_win) - min(timestamps_in_win)) / 3600.0, 0.25)
+            else:
+                span_h = max((now_ep - STATE["started_epoch"]) / 3600.0, 0.25)
+        else:
+            span_h = window_hours
+        usd_per_hour = round(total_usd_all / span_h, 2) if total_usd_all > 0 else 0.0
+        sc_per_hour = round(len(scs) / span_h, 1) if scs else 0.0
+
         total_mentions_all = max(STATE["total_chat_mentions"], 0)
         ranked = []
         for name, info in by_participant.items():
@@ -1558,6 +2245,16 @@ def build_stats():
             off_info = off_pts.get(name, {})
             off_p = off_info.get("pts", 0)
             off_share = round((off_p / off_total * 100.0), 1) if (off_total > 0 and off_p > 0) else 0.0
+            top_regions = sorted(
+                [
+                    {
+                        "currency": cc, "region": CURRENCY_REGIONS.get(cc, cc), "usd": uu,
+                        "pct": round(uu / info["usd"] * 100.0, 1) if info["usd"] > 0 else 0.0,
+                    }
+                    for cc, uu in info["curr_usd"].items() if uu > 0
+                ],
+                key=lambda x: -x["usd"],
+            )[:4]
 
             ranked.append({
                 "participant": name,
@@ -1566,6 +2263,7 @@ def build_stats():
                 "usd": info["usd"],
                 "other": info["other"],
                 "currencies": info["currencies"],
+                "top_regions": top_regions,
                 "share_pct": share,
                 "unique_donors": len(info["donors"]),
                 "whale_pct": whale_pct,
@@ -1595,9 +2293,11 @@ def build_stats():
 
         gd_sorted = sorted(global_donors.items(), key=lambda kv: (kv[1]["usd"], kv[1]["count"], kv[0].lower()), reverse=True)
         global_top = []
-        for author, info in gd_sorted[:25]:
+        cross_team = []
+        for author, info in gd_sorted:
             by_p_sorted = sorted(info["by_p"].items(), key=lambda x: -x[1])
-            global_top.append({
+            real_teams = [k for k, _ in by_p_sorted if k != "Sin asignar"]
+            obj = {
                 "author": author,
                 "count": info["count"],
                 "usd": info["usd"],
@@ -1605,12 +2305,25 @@ def build_stats():
                 "last_time": info["last_time"],
                 "primary_participant": by_p_sorted[0][0] if by_p_sorted else "Sin asignar",
                 "breakdown": [{"participant": k, "usd": v} for k, v in by_p_sorted],
-            })
+            }
+            if len(global_top) < 25:
+                global_top.append(obj)
+            if len(real_teams) >= 2 and len(cross_team) < 15:
+                cross_team.append(obj)
+
+        duplicate_bursts = sorted(
+            [
+                {"msg": v["msg"], "count": v["count"], "unique_authors": len(v["authors"]), "usd": v["usd"], "participant": v["participant"]}
+                for v in msg_dups.values() if v["count"] >= 3
+            ],
+            key=lambda x: (-x["count"], -x["usd"]),
+        )[:10]
 
         currency_breakdown = sorted(
             [
                 {
                     "currency": c,
+                    "region": CURRENCY_REGIONS.get(c, c),
                     "original": totals_by_currency[c],
                     "usd_equiv": currency_usd_equiv.get(c, 0.0),
                     "share_pct": round(currency_usd_equiv.get(c, 0.0) / total_usd_all * 100.0, 1) if total_usd_all > 0 else 0.0,
@@ -1622,7 +2335,14 @@ def build_stats():
 
         hourly_series = sorted(hourly_map.values(), key=lambda x: x["hour"])[-24:]
 
+        # Uptime calculation (24h window relative to running duration)
+        gaps_24 = [g for g in STATE["gaps"] if (_parse_any_ts(g.get("ended_at")) or 0) >= now_ep - 86400]
+        gap_secs = sum(int(g.get("duration_sec") or 0) for g in gaps_24)
+        obs_secs = max(min(now_ep - STATE["started_epoch"], 86400.0), 60.0)
+        uptime_pct = round(max(0.0, min(100.0, (obs_secs - min(gap_secs, obs_secs)) / obs_secs * 100.0)), 2)
+
         return {
+            "window": window,
             "video_id": STATE["video_id"],
             "title": STATE["title"],
             "is_live": STATE["is_live"],
@@ -1630,15 +2350,35 @@ def build_stats():
             "last_poll": STATE["last_poll"],
             "last_error": STATE["last_error"],
             "stream_history": list(STATE["stream_history"]),
+            "daily_summary": daily_summary,
             "total_chat_actions": STATE["total_chat_actions"],
             "total_chat_mentions": total_mentions_all,
             "total_superchats": len(scs),
+            "total_superchats_all": len(all_scs),
             "total_usd_equiv": total_usd_all,
+            "velocity": {
+                "usd_per_hour": usd_per_hour,
+                "sc_per_hour": sc_per_hour,
+                "net_est_70": round(total_usd_all * 0.70, 2),
+                "net_est_50": round(total_usd_all * 0.50, 2),
+                "span_hours": round(span_h, 2),
+            },
             "totals_by_currency": totals_by_currency,
             "currency_breakdown": currency_breakdown,
             "unconverted_currencies": unconverted,
             "hourly_series": hourly_series,
             "spikes": list(reversed(STATE["spikes"][-25:])),
+            "events": list(reversed(STATE["events"][-30:])),
+            "anomalies": {
+                "duplicate_bursts": duplicate_bursts,
+                "cross_team_donors": cross_team,
+            },
+            "uptime": {
+                "pct_24h": uptime_pct,
+                "gap_count_24h": len(gaps_24),
+                "gap_sec_24h": gap_secs,
+                "gaps_recent": list(reversed(STATE["gaps"][-15:])),
+            },
             "memberships": {
                 "total": STATE["memberships_total"],
                 "gifted": STATE["gifted_memberships_total"],
@@ -1656,6 +2396,9 @@ def build_stats():
             "audit": {
                 "chat_mode": STATE["chat_mode"],
                 "ticker_superchats": STATE["ticker_superchats"],
+                "replay_superchats": STATE["replay_superchats"],
+                "overrides_count": len(STATE["overrides"]),
+                "backfill_status": STATE["backfill_status"],
                 "reason_counts": reason_counts,
                 "unassigned_with_text": sum(1 for x in unassigned_recent if (x["message"] or "").strip()),
                 "unassigned_recent": list(reversed(unassigned_recent[-30:])),
@@ -1671,11 +2414,14 @@ def build_stats():
             "integrations": {
                 "supabase": bool(SUPABASE_URL and SUPABASE_KEY),
                 "supabase_loaded": STATE["supabase_loaded"],
+                "supabase_last_sync": STATE["supabase_last_sync"],
                 "supabase_error": STATE["supabase_last_error"],
                 "telegram": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
                 "discord": bool(DISCORD_WEBHOOK_URL),
                 "alerts_sent": STATE["alerts_sent"],
                 "alert_min_usd": ALERT_MIN_USD,
+                "hourly_digest": HOURLY_DIGEST,
+                "admin_enabled": bool(ADMIN_TOKEN),
             },
             "leaderboard": ranked,
             "unassigned": unassigned_summary,
@@ -1684,7 +2430,7 @@ def build_stats():
                 "total": STATE["alofoke_insults_chat"] + STATE["alofoke_insults_sc"],
                 "chat": STATE["alofoke_insults_chat"],
                 "superchat": STATE["alofoke_insults_sc"],
-                "recent": list(reversed(STATE["alofoke_insults_recent"][-40:])),
+                "recent": list(reversed(STATE["alofoke_insults_recent"][-50:])),
             },
             "recent": list(reversed(enriched_recent[-100:])),
         }
@@ -1715,7 +2461,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <meta name="theme-color" content="#080809" />
-<title>La Casa de Alofoke 3 · Auditoría de Super Chats</title>
+<title>La Casa de Alofoke 3 · Plataforma 24/7</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -1734,6 +2480,9 @@ DASHBOARD_HTML = r"""<!doctype html>
     --ink-soft: #d4d4d8;
     --muted: #8a8a93;
     --accent: #e10600;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
     --bar-top: #d4d4d8;
     --bar-rest: #52525b;
     --bar-track: #1f1f24;
@@ -1744,8 +2493,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { background: var(--bg); color: var(--ink); font-family: var(--font-body); -webkit-font-smoothing: antialiased; overflow-x: clip; }
   body { min-height: 100vh; display: flex; flex-direction: column; }
-  button, a, input { font-family: inherit; color: inherit; }
-  button:focus-visible, a:focus-visible, input:focus-visible, .p-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  button, a, input, select { font-family: inherit; color: inherit; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, .p-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
   .topbar {
     position: sticky; top: 0; z-index: 30;
@@ -1755,34 +2504,37 @@ DASHBOARD_HTML = r"""<!doctype html>
   .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .live-tag { flex-shrink: 0; background: var(--accent); color: #fff; font-family: var(--font-display); font-weight: 800; font-size: 13px; letter-spacing: 0.08em; padding: 3px 8px; border-radius: 1px; line-height: 1; text-transform: uppercase; }
   .live-tag.off { background: #3f3f46; color: #d4d4d8; }
-  .brand h1 { font-family: var(--font-display); font-weight: 800; font-size: 25px; letter-spacing: 0.02em; line-height: 1; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand h1 { font-family: var(--font-display); font-weight: 800; font-size: 24px; letter-spacing: 0.02em; line-height: 1; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .brand .vid { font-family: var(--font-mono); font-size: 11px; color: var(--muted); padding-left: 12px; border-left: 1px solid var(--rule); white-space: nowrap; }
-  .topbar-right { display: flex; align-items: center; gap: 14px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-  .btn-csv { border: 1px solid var(--rule); background: var(--surface); color: var(--ink-soft); text-decoration: none; padding: 5px 10px; font-family: var(--font-mono); font-size: 11px; border-radius: 2px; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; }
-  .btn-csv:hover { border-color: var(--ink-soft); color: #fff; }
+  .topbar-right { display: flex; align-items: center; gap: 10px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .btn-top { border: 1px solid var(--rule); background: var(--surface); color: var(--ink-soft); text-decoration: none; padding: 5px 10px; font-family: var(--font-mono); font-size: 11px; border-radius: 2px; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; }
+  .btn-top:hover { border-color: var(--ink-soft); color: #fff; }
 
   .summary-strip {
     display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.7fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 1.05fr) minmax(0, 0.8fr);
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.72fr) minmax(0, 0.92fr) minmax(0, 0.92fr) minmax(0, 1.15fr) minmax(0, 0.78fr);
     border-bottom: 1px solid var(--rule); background: var(--surface); width: 100%;
   }
-  .sum-cell { padding: 16px 22px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .sum-cell { padding: 14px 20px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .sum-cell:last-child { border-right: none; }
   .sum-cell.sum-click { cursor: pointer; background: transparent; border-top: none; border-bottom: none; border-left: none; text-align: left; }
   .sum-cell.sum-click:hover { background: #191213; }
-  .sum-label { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); letter-spacing: 0.03em; }
-  .sum-val { font-family: var(--font-display); font-weight: 800; font-size: 44px; line-height: 0.96; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sum-val.sm { font-size: 30px; margin-top: 6px; }
-  .sum-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sum-label { font-family: var(--font-mono); font-size: 10px; color: var(--muted); letter-spacing: 0.03em; }
+  .sum-val { font-family: var(--font-display); font-weight: 800; font-size: 40px; line-height: 0.96; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sum-val.sm { font-size: 27px; margin-top: 5px; }
+  .sum-sub { font-family: var(--font-mono); font-size: 10px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  .control-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 24px; border-bottom: 1px solid var(--rule); background: var(--surface-head); min-height: 44px; }
-  .tabs { display: flex; align-items: stretch; gap: 4px; height: 44px; }
-  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 0 13px; font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--muted); cursor: pointer; letter-spacing: 0.03em; display: inline-flex; align-items: center; white-space: nowrap; }
+  .control-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 24px; border-bottom: 1px solid var(--rule); background: var(--surface-head); min-height: 44px; flex-wrap: wrap; }
+  .tabs { display: flex; align-items: stretch; gap: 2px; height: 44px; }
+  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 0 12px; font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--muted); cursor: pointer; letter-spacing: 0.03em; display: inline-flex; align-items: center; white-space: nowrap; }
   .tab:hover { color: var(--ink); }
   .tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
   .tab.mobile-only { display: none; }
-  .search-wrap { display: flex; align-items: center; gap: 8px; }
-  .search-input { background: var(--bg); border: 1px solid var(--rule); color: var(--ink); font-family: var(--font-mono); font-size: 11.5px; padding: 6px 10px; width: 240px; border-radius: 2px; }
+  .ctrl-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
+  .win-pills { display: inline-flex; align-items: center; gap: 3px; }
+  .w-pill { background: transparent; border: 1px solid var(--rule); color: var(--muted); font-family: var(--font-mono); font-size: 10px; padding: 4px 8px; border-radius: 2px; cursor: pointer; white-space: nowrap; }
+  .w-pill.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .search-input { background: var(--bg); border: 1px solid var(--rule); color: var(--ink); font-family: var(--font-mono); font-size: 11px; padding: 5px 10px; width: 220px; border-radius: 2px; }
   .search-input::placeholder { color: #67676f; }
 
   .err-banner { display: none; background: #231113; border-bottom: 1px solid var(--accent); color: #fca5a5; padding: 8px 24px; font-family: var(--font-mono); font-size: 11px; }
@@ -1791,7 +2543,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .main-grid { flex: 1; display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); min-height: 0; }
   .col-left { border-right: 1px solid var(--rule); display: flex; flex-direction: column; min-width: 0; }
   .col-right { display: flex; flex-direction: column; background: var(--surface); min-width: 0; }
-  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 22px; border-bottom: 1px solid var(--rule); background: var(--surface-head); font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 22px; border-bottom: 1px solid var(--rule); background: var(--surface-head); font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); flex-wrap: wrap; }
   .sec-head strong { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; }
 
   .status-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
@@ -1830,6 +2582,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .donor-drawer { display: none; background: var(--surface-open); border-top: 1px solid var(--rule); padding: 12px 22px 14px 72px; }
   .p-item.open .donor-drawer { display: block; }
   .drawer-title { font-family: var(--font-mono); font-size: 10px; color: var(--muted); letter-spacing: 0.04em; margin-bottom: 8px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .region-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .r-chip { font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-soft); border: 1px solid #2e2e36; background: #101014; padding: 2px 6px; }
   .d-row { display: grid; grid-template-columns: 28px minmax(110px, 1fr) minmax(70px, 1.1fr) 44px 86px; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid #222228; font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .d-row:last-child { border-bottom: none; }
   .d-rank { color: var(--muted); font-size: 10.5px; }
@@ -1840,12 +2594,15 @@ DASHBOARD_HTML = r"""<!doctype html>
   .d-sc { text-align: right; color: var(--muted); font-size: 10.5px; }
   .d-usd { text-align: right; color: var(--ink); font-weight: 600; }
 
-  .donors-view, .analysis-view, .insult-view { display: none; flex: 1; min-width: 0; }
+  .donors-view, .analysis-view, .audience-view, .insult-view { display: none; flex: 1; min-width: 0; }
   .donors-view.active { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
-  .analysis-view.active { display: flex; flex-direction: column; }
-  .insult-view.active { display: flex; flex-direction: column; }
+  .analysis-view.active, .audience-view.active, .insult-view.active { display: flex; flex-direction: column; }
 
-  .an-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); border-bottom: 1px solid var(--rule); }
+  .kpi4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--rule); background: var(--surface); }
+  .kpi4-cell { padding: 14px 20px; border-right: 1px solid var(--rule); min-width: 0; }
+  .kpi4-cell:last-child { border-right: none; }
+
+  .an-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); border-bottom: 1px solid var(--rule); }
   .an-block { padding: 18px 22px; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); min-width: 0; }
   .an-block:last-child { border-right: none; }
   .an-title { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; color: var(--ink); letter-spacing: 0.04em; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -1856,11 +2613,17 @@ DASHBOARD_HTML = r"""<!doctype html>
   .cmp-head .r, .cmp-row .r { text-align: right; }
   .cmp-name { font-family: var(--font-body); font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  .status-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .day-row { display: grid; grid-template-columns: 94px 52px 92px minmax(0, 1fr) 86px; gap: 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--rule-soft); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .day-row.head { color: var(--muted); font-size: 10px; border-bottom-color: var(--rule); }
+  .day-row .r { text-align: right; }
+
+  .status-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
   .st-tile { border: 1px solid var(--rule); background: var(--surface); padding: 10px 12px; font-family: var(--font-mono); font-size: 11px; }
   .st-tile .k { color: var(--muted); font-size: 9.5px; margin-bottom: 4px; }
   .st-tile .v { color: var(--ink); font-weight: 600; }
   .st-tile .v.off { color: var(--muted); }
+  .st-tile .v.ok { color: var(--ok); }
+  .st-tile .v.bad { color: var(--bad); }
 
   .p-donors-card { padding: 14px 22px; border-bottom: 1px solid var(--rule); }
   .p-donors-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; gap: 8px; }
@@ -1885,21 +2648,24 @@ DASHBOARD_HTML = r"""<!doctype html>
   .feed-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .feed-amt { font-family: var(--font-display); font-weight: 800; font-size: 24px; line-height: 1; font-variant-numeric: tabular-nums; color: var(--ink); }
   .feed-time { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .feed-mid { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .feed-mid { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; flex-wrap: wrap; }
   .feed-author { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-soft); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .feed-target { flex-shrink: 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink); border: 1px solid #35353c; padding: 2px 6px; background: #1c1c20; }
   .feed-target.lead { border-color: var(--accent); color: #fff; }
   .feed-msg { font-size: 13px; line-height: 1.42; color: #b8b8c0; word-break: break-word; }
+  .btn-ovr { background: transparent; border: 1px solid #32323a; color: var(--muted); font-family: var(--font-mono); font-size: 9px; padding: 1px 5px; cursor: pointer; }
+  .btn-ovr:hover { border-color: var(--ink-soft); color: #fff; }
+  .ovr-bar { display: flex; gap: 6px; margin-top: 4px; align-items: center; }
+  .ovr-sel { background: var(--bg); border: 1px solid var(--rule); color: var(--ink); font-family: var(--font-mono); font-size: 10.5px; padding: 3px 6px; }
   .empty { padding: 24px 22px; color: var(--muted); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; }
-
   .main-grid.hidden { display: none; }
 
   @media (max-width: 960px) {
     .topbar { padding: 0 12px; height: 50px; width: 100%; }
     .brand { gap: 8px; flex: 1; min-width: 0; }
     .brand .vid, .topbar-right .poll-txt { display: none; }
-    .brand h1 { font-size: 18px; }
-    .btn-csv { padding: 4px 8px; font-size: 10px; }
+    .brand h1 { font-size: 17px; }
+    .btn-top { padding: 4px 7px; font-size: 10px; }
 
     .summary-strip { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
     .sum-cell { padding: 10px 12px; border-bottom: 1px solid var(--rule); min-width: 0; overflow: hidden; }
@@ -1907,15 +2673,19 @@ DASHBOARD_HTML = r"""<!doctype html>
     .sum-cell:nth-child(5), .sum-cell:nth-child(6) { border-bottom: none; }
     .sum-val { font-size: 26px; }
     .sum-val.sm { font-size: 18px; margin-top: 3px; }
-    .sum-label { font-size: 9.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .sum-sub { font-size: 9.5px; }
 
-    .control-bar { padding: 0 8px 8px; flex-wrap: wrap; gap: 6px; width: 100%; }
-    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; }
-    .tab { justify-content: center; padding: 0 2px; font-size: 10px; letter-spacing: 0; }
+    .kpi4 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .kpi4-cell { padding: 10px 12px; border-bottom: 1px solid var(--rule); }
+    .kpi4-cell:nth-child(2n) { border-right: none; }
+
+    .control-bar { padding: 0 8px 8px; gap: 6px; width: 100%; }
+    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; }
+    .tab { justify-content: center; padding: 0 2px; font-size: 9.5px; letter-spacing: 0; }
     .tab.mobile-only { display: inline-flex; }
     .tab .d-lbl { display: none; }
-    .search-wrap { width: 100%; }
+    .ctrl-right { width: 100%; flex-direction: column; align-items: stretch; gap: 6px; }
+    .win-pills { justify-content: space-between; }
+    .w-pill { flex: 1; text-align: center; padding: 4px 4px; }
     .search-input { width: 100%; min-height: 36px; font-size: 12.5px; }
 
     .main-grid { grid-template-columns: minmax(0, 1fr); width: 100%; }
@@ -1923,10 +2693,9 @@ DASHBOARD_HTML = r"""<!doctype html>
     .main-grid[data-mobile-tab="ranking"] .col-right { display: none; }
     .main-grid[data-mobile-tab="feed"] .col-left { display: none; }
 
-    .sec-head { padding: 9px 12px; font-size: 9.5px; flex-wrap: wrap; gap: 6px; }
+    .sec-head { padding: 9px 12px; font-size: 9.5px; }
     .lb-head { display: none; }
-
-    .p-row { width: 100%; max-width: 100%; grid-template-columns: 28px minmax(0, 1fr) auto; grid-template-areas: "pos name usd" "pos bar bar" "pos donor donor"; gap: 6px 8px; padding: 11px 12px; overflow: hidden; }
+    .p-row { width: 100%; grid-template-columns: 28px minmax(0, 1fr) auto; grid-template-areas: "pos name usd" "pos bar bar" "pos donor donor"; gap: 6px 8px; padding: 11px 12px; overflow: hidden; }
     .p-row .pos { grid-area: pos; font-size: 20px; align-self: start; padding-top: 1px; }
     .p-row .name-col { grid-area: name; min-width: 0; }
     .p-row .p-topdonor, .p-row .num-sc, .p-row .num-pct, .p-row .num-gap { display: none; }
@@ -1936,15 +2705,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     .p-row .m-donor-line { grid-area: donor; font-family: var(--font-mono); font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
     .p-row .m-donor-line b { color: var(--ink-soft); font-weight: 500; }
 
-    .donor-drawer { padding: 10px 12px 12px 12px; width: 100%; overflow: hidden; }
+    .donor-drawer { padding: 10px 12px 12px 12px; }
     .d-row { grid-template-columns: 22px minmax(0, 1fr) 36px 72px; gap: 6px; font-size: 11px; }
     .d-track { display: none; }
 
-    .donors-view.active { grid-template-columns: minmax(0, 1fr); }
-    .an-grid { grid-template-columns: minmax(0, 1fr); }
+    .donors-view.active, .an-grid { grid-template-columns: minmax(0, 1fr); }
     .an-block { border-right: none; padding: 14px 12px; }
     .cmp-head, .cmp-row { grid-template-columns: minmax(90px, 1fr) 54px 54px 66px; font-size: 10px; }
     .cmp-hide-m { display: none; }
+    .day-row { grid-template-columns: 80px 36px 74px minmax(0, 1fr); font-size: 10px; }
+    .day-hide-m { display: none; }
     .g-row { grid-template-columns: 28px minmax(0, 1fr) 42px 78px; gap: 8px; padding: 10px 12px; }
     .g-row .pos { font-size: 17px; }
     .g-row .d-track { display: none; }
@@ -1961,12 +2731,13 @@ DASHBOARD_HTML = r"""<!doctype html>
   <header class="topbar">
     <div class="brand">
       <span class="live-tag" id="liveBadge">EN VIVO</span>
-      <h1>La Casa de Alofoke 3</h1>
-      <span class="vid" id="vidInfo">Dxi1CRQMQZo</span>
+      <h1 id="streamTitle">La Casa de Alofoke 3</h1>
+      <span class="vid" id="vidInfo">Dxi1CRQMQZo · 24/7</span>
     </div>
     <div class="topbar-right">
       <span class="poll-txt" id="pollTime">Conectando...</span>
-      <a class="btn-csv" href="/api/export.csv">CSV</a>
+      <a class="btn-top" href="/overlay" target="_blank" title="Overlay OBS / pantalla completa">OBS</a>
+      <a class="btn-top" href="/api/export.csv">CSV</a>
     </div>
   </header>
 
@@ -1974,7 +2745,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <section class="summary-strip" aria-label="Resumen en vivo">
     <div class="sum-cell">
-      <span class="sum-label">Total equivalente (USD)</span>
+      <span class="sum-label" id="totalLabel">Total equiv. (USD)</span>
       <div class="sum-val" id="totalUsd">$0.00</div>
       <span class="sum-sub" id="otherCurr">Esperando envíos</span>
     </div>
@@ -1993,11 +2764,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="sum-val sm" id="topDonorGlobal">—</div>
       <span class="sum-sub" id="topDonorSub">0 mensajes leídos</span>
     </div>
-    <div class="sum-cell" id="subsCell">
+    <button class="sum-cell sum-click" id="subsCell" type="button" onclick="setView('audience')">
       <span class="sum-label">Suscriptores canal (vivo)</span>
       <div class="sum-val sm" id="subsVal">—</div>
       <span class="sum-sub" id="subsSub">Consultando...</span>
-    </div>
+    </button>
     <button class="sum-cell sum-click" type="button" onclick="setView('insults')">
       <span class="sum-label">Insultos a Alofoke</span>
       <div class="sum-val sm" id="insultTotal">0</div>
@@ -2005,16 +2776,24 @@ DASHBOARD_HTML = r"""<!doctype html>
     </button>
   </section>
 
-  <nav class="control-bar" aria-label="Vistas">
+  <nav class="control-bar" aria-label="Vistas y ventanas">
     <div class="tabs">
       <button class="tab active" type="button" data-view="ranking">Ranking</button>
       <button class="tab" type="button" data-view="donors"><span class="d-lbl">Top&nbsp;</span>Donadores</button>
+      <button class="tab" type="button" data-view="audience">Audiencia</button>
       <button class="tab" type="button" data-view="analysis">Análisis</button>
       <button class="tab" type="button" data-view="insults">Alofoke</button>
       <button class="tab mobile-only" type="button" data-view="feed">En Vivo</button>
     </div>
-    <div class="search-wrap">
-      <input class="search-input" id="filterInput" type="search" placeholder="Filtrar participante, @donador o texto..." aria-label="Filtrar datos" />
+    <div class="ctrl-right">
+      <div class="win-pills" id="winPills" aria-label="Ventana de tiempo">
+        <button class="w-pill on" type="button" data-win="all">Todo</button>
+        <button class="w-pill" type="button" data-win="today">Hoy RD</button>
+        <button class="w-pill" type="button" data-win="24h">24h</button>
+        <button class="w-pill" type="button" data-win="6h">6h</button>
+        <button class="w-pill" type="button" data-win="1h">1h</button>
+      </div>
+      <input class="search-input" id="filterInput" type="search" placeholder="Filtrar participante, @donador..." aria-label="Filtrar datos" />
     </div>
   </nav>
 
@@ -2022,7 +2801,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <main class="main-grid" id="mainGrid" data-mobile-tab="ranking">
     <section class="col-left">
       <div class="sec-head">
-        <strong>TABLA DE POSICIONES · SUPER CHATS</strong>
+        <strong id="lbTitle">TABLA DE POSICIONES · SUPER CHATS</strong>
         <div class="status-pills" id="statusPills">
           <button class="s-pill on" type="button" data-status="all">Todos 26</button>
           <button class="s-pill" type="button" data-status="active">Activos 16</button>
@@ -2047,11 +2826,46 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="col-left">
       <div class="sec-head"><strong>TOP 25 DONADORES GLOBALES</strong><span>Suma equivalente en USD</span></div>
       <div id="globalDonors"></div>
+      <div class="sec-head" style="border-top:1px solid var(--rule)"><strong>CRUCES DE BANDOS</strong><span>Donaron a 2+ participantes</span></div>
+      <div id="crossDonors"></div>
     </div>
     <aside class="col-right">
       <div class="sec-head"><strong>TOP DONADORES POR PARTICIPANTE</strong><span>Top 5 de cada concursante</span></div>
       <div id="participantDonors"></div>
     </aside>
+  </section>
+
+  <!-- 24/7 Audience & Marathon View -->
+  <section class="audience-view" id="audienceView">
+    <div class="kpi4">
+      <div class="kpi4-cell"><div class="sum-label">Suscriptores en vivo</div><div class="sum-val sm" id="audSubs">—</div><div class="sum-sub" id="audSubsMeta">—</div></div>
+      <div class="kpi4-cell"><div class="sum-label">Ritmo / Hito</div><div class="sum-val sm" id="audRate">—</div><div class="sum-sub" id="audMilestone">—</div></div>
+      <div class="kpi4-cell"><div class="sum-label">Likes del directo</div><div class="sum-val sm" id="audLikes">—</div><div class="sum-sub" id="audLikesMeta">Espectadores ocultos por el canal</div></div>
+      <div class="kpi4-cell"><div class="sum-label">Maratón 24/7 &amp; Uptime</div><div class="sum-val sm" id="audUptime">—</div><div class="sum-sub" id="audMarathon">—</div></div>
+    </div>
+
+    <div class="an-grid">
+      <div class="an-block">
+        <div class="an-title">HISTORIAL DE SUSCRIPTORES (24H) <span id="subsChartMeta">Persistido en Supabase</span></div>
+        <div id="subsChart"></div>
+      </div>
+      <div class="an-block">
+        <div class="an-title">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">YouTube live</span></div>
+        <div id="likesChart"></div>
+      </div>
+    </div>
+
+    <div class="an-grid">
+      <div class="an-block">
+        <div class="an-title">RESUMEN POR DÍA (HORA RD · UTC-4) <span>Acumulado real</span></div>
+        <div class="day-row head"><span>FECHA RD</span><span class="r">SC</span><span class="r">TOTAL USD</span><span>LÍDER</span><span class="r day-hide-m">LÍDER USD</span></div>
+        <div id="dailyList"></div>
+      </div>
+      <div class="an-block">
+        <div class="an-title">SALUD DEL RASTREO 24/7 &amp; HUECOS (&gt;60s) <span id="gapsMeta">Sin cortes</span></div>
+        <div id="gapsList"></div>
+      </div>
+    </div>
   </section>
 
   <!-- Full Analytics View -->
@@ -2062,38 +2876,41 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div id="hourlyChart"></div>
       </div>
       <div class="an-block">
-        <div class="an-title">DETECTOR DE PICOS (VENTANA 5 MIN) <span>≥ $50 o ≥ 4 SC de una cuenta</span></div>
+        <div class="an-title">TIMELINE VIRAL &amp; PICOS (5 MIN) <span>Rebases, picos y cambios</span></div>
         <div id="spikesList"></div>
       </div>
     </div>
 
-    <div class="an-block" style="border-right:none">
-      <div class="an-title">COMPARATIVA: CHAT ORGÁNICO vs SUPER CHATS EN VIVO vs TABLA OFICIAL <span id="offMeta">Cargando corte oficial...</span></div>
-      <div class="cmp-head">
-        <span>PARTICIPANTE</span>
-        <span class="r">CHAT %</span>
-        <span class="r">SC VIVO %</span>
-        <span class="r cmp-hide-m">OFICIAL %</span>
-        <span class="r">OFIC. PTS</span>
+    <div class="an-grid">
+      <div class="an-block">
+        <div class="an-title">COMPARATIVA: CHAT vs SC VIVO vs TABLA OFICIAL <span id="offMeta">Cargando...</span></div>
+        <div class="cmp-head">
+          <span>PARTICIPANTE</span>
+          <span class="r">CHAT %</span>
+          <span class="r">SC VIVO %</span>
+          <span class="r cmp-hide-m">OFICIAL %</span>
+          <span class="r">OFIC. PTS</span>
+        </div>
+        <div id="cmpRows"></div>
       </div>
-      <div id="cmpRows"></div>
+      <div class="an-block">
+        <div class="an-title">ANOMALÍAS Y RÁFAGAS COORDINADAS <span>Mensajes repetidos ≥ 3×</span></div>
+        <div id="anomList"></div>
+        <div class="an-title" style="margin-top:16px">DESGLOSE POR PAÍS / MONEDA <span>FX en vivo</span></div>
+        <div id="currList"></div>
+      </div>
     </div>
 
     <div class="an-grid">
       <div class="an-block">
-        <div class="an-title">DESGLOSE POR MONEDA / PAÍS <span>Convertido con FX en vivo</span></div>
-        <div id="currList"></div>
-      </div>
-      <div class="an-block">
-        <div class="an-title">MEMBRESÍAS Y REGALOS <span id="memMeta">0 nuevas · 0 regaladas</span></div>
+        <div class="an-title">MEMBRESÍAS Y LIVE GIFTS <span id="memMeta">0 nuevas · 0 regaladas</span></div>
         <div id="memList"></div>
       </div>
-    </div>
-
-    <div class="an-block" style="border-right:none;border-bottom:none">
-      <div class="an-title">ESTADO DE ALERTAS, AUDITORÍA Y DIRECTOS <span>Configurables vía env vars en Render</span></div>
-      <div class="status-row" id="integGrid"></div>
-      <div id="auditReasons" style="margin-top:12px;font-family:var(--font-mono);font-size:11px;color:var(--muted)"></div>
+      <div class="an-block" style="border-right:none">
+        <div class="an-title">AUDITORÍA, PERSISTENCIA Y ALERTAS <span>Render + Supabase 24/7</span></div>
+        <div class="status-row" id="integGrid"></div>
+        <div id="auditReasons" style="margin-top:12px;font-family:var(--font-mono);font-size:11px;color:var(--muted)"></div>
+      </div>
     </div>
   </section>
 
@@ -2110,13 +2927,25 @@ DASHBOARD_HTML = r"""<!doctype html>
 
 <script>
 let currentView = "ranking";
+let currentWindow = "all";
 let statusFilter = "all";
 let expanded = new Set();
+let editingId = null;
 let lastData = null;
+
+const PARTICIPANT_OPTIONS = [
+  "Sin asignar", "Edward Cruz", "Pouzi", "Bororo", "Valu Valcarcel", "Placi", "Davis Flow",
+  "Kerry Kambell", "Hector Poncelas", "Alondra Carvajal", "Andrea Valdiri", "Nesi PR",
+  "Genesis Escorihuela", "Serpiente Venenosa", "Masha", "Manuel Conet", "Carlos Montesquieu",
+  "Supremo", "Elsa Oseguera", "Rony Alca", "Salma Flores", "Monchy Cadena",
+  "Ely La Bella", "Luis Vergel", "Kimberlyn Navarro", "Las Ocurrencias de Victor", "Las Mellas 3030"
+];
 
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money = v => "$" + Number(v || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtOther = obj => Object.entries(obj || {}).map(([k,v]) => `${k} ${Number(v).toLocaleString("en-US",{maximumFractionDigits:2})}`).join(" · ");
+const winLabels = { all: "Todo", today: "Hoy RD", "24h": "24h", "6h": "6h", "1h": "1h" };
+const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", emoji: "emoji", aproximado: "aprox.", manual: "manual", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
 
 function fmtTime(utcStr) {
   if (!utcStr) return "—";
@@ -2129,16 +2958,23 @@ function setView(v) {
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === v));
   const mg = document.getElementById("mainGrid");
   const dv = document.getElementById("donorsView");
+  const au = document.getElementById("audienceView");
   const av = document.getElementById("analysisView");
   const iv = document.getElementById("insultsView");
-  mg.classList.add("hidden"); dv.classList.remove("active"); av.classList.remove("active"); iv.classList.remove("active");
+  mg.classList.add("hidden"); dv.classList.remove("active"); au.classList.remove("active"); av.classList.remove("active"); iv.classList.remove("active");
   if (v === "donors") dv.classList.add("active");
+  else if (v === "audience") au.classList.add("active");
   else if (v === "analysis") av.classList.add("active");
   else if (v === "insults") iv.classList.add("active");
   else { mg.classList.remove("hidden"); mg.setAttribute("data-mobile-tab", v === "feed" ? "feed" : "ranking"); }
 }
 
 document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+document.querySelectorAll(".w-pill").forEach(b => b.addEventListener("click", () => {
+  currentWindow = b.dataset.win;
+  document.querySelectorAll(".w-pill").forEach(x => x.classList.toggle("on", x.dataset.win === currentWindow));
+  refresh();
+}));
 document.querySelectorAll(".s-pill").forEach(b => b.addEventListener("click", () => {
   statusFilter = b.dataset.status;
   document.querySelectorAll(".s-pill").forEach(x => x.classList.toggle("on", x.dataset.status === statusFilter));
@@ -2152,6 +2988,39 @@ function toggleRow(name) {
   if (lastData) render(lastData);
 }
 
+function startOverride(id) {
+  editingId = (editingId === id) ? null : id;
+  if (lastData) render(lastData);
+}
+
+async function saveOverride(id) {
+  const sel = document.getElementById("ovr_" + id);
+  if (!sel) return;
+  let tok = sessionStorage.getItem("alofoke_admin_token") || "";
+  if (!tok) {
+    tok = prompt("Ingresa ADMIN_TOKEN (configurado en Render):") || "";
+    if (!tok) return;
+    sessionStorage.setItem("alofoke_admin_token", tok);
+  }
+  try {
+    const r = await fetch("/api/admin/override", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+      body: JSON.stringify({ id, participant: sel.value }),
+    });
+    if (r.status === 403) {
+      sessionStorage.removeItem("alofoke_admin_token");
+      alert("ADMIN_TOKEN incorrecto o no configurado.");
+      return;
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    editingId = null;
+    refresh();
+  } catch (e) {
+    alert("Error al reasignar: " + e.message);
+  }
+}
+
 function renderHourlyChart(series) {
   if (!series || !series.length) return `<div class="empty" style="padding:12px 0">Esperando datos horarios...</div>`;
   const maxV = Math.max(...series.map(x => x.usd), 1);
@@ -2163,11 +3032,11 @@ function renderHourlyChart(series) {
     const y = padT + (innerH - bh);
     const fill = pt.usd === maxV ? "#e10600" : "#71717a";
     const lbl = pt.hour.slice(11, 13) + "h";
-    return `<g><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" rx="1"/>`
+    return `<g><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" rx="1"><title>${esc(pt.hour)} · ${money(pt.usd)} (${pt.count} SC)</title></rect>`
       + (series.length <= 16 || i % 2 === 0 ? `<text x="${(x + bw/2).toFixed(1)}" y="${h-6}" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${lbl}</text>` : "")
       + `</g>`;
   }).join("");
-  document.getElementById("hourlyMeta").textContent = `Pico $${maxV.toFixed(2)} · Baseline 0`;
+  document.getElementById("hourlyMeta").textContent = `Pico ${money(maxV)} · UTC`;
   return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img" aria-label="USD por hora">
     <line x1="0" y1="${padT}" x2="${w}" y2="${padT}" stroke="#252529" stroke-width="1"/>
     <line x1="0" y1="${padT + innerH/2}" x2="${w}" y2="${padT + innerH/2}" stroke="#1b1b1f" stroke-width="1"/>
@@ -2176,30 +3045,63 @@ function renderHourlyChart(series) {
   </svg>`;
 }
 
+function renderLineChart(points, key, strokeColor, emptyTxt) {
+  const valid = (points || []).filter(p => p[key] != null);
+  if (valid.length < 2) return `<div class="empty" style="padding:18px 0">${esc(emptyTxt || "Acumulando muestras...")}</div>`;
+  const vals = valid.map(p => Number(p[key]));
+  const minV = Math.min(...vals), maxV = Math.max(...vals);
+  const span = Math.max(maxV - minV, 1);
+  const w = 640, h = 155, padL = 6, padR = 6, padT = 18, padB = 22;
+  const iw = w - padL - padR, ih = h - padT - padB;
+  const coords = valid.map((p, i) => {
+    const x = padL + (i / (valid.length - 1)) * iw;
+    const y = padT + (1 - (Number(p[key]) - minV) / span) * ih;
+    return [x, y];
+  });
+  const lineD = coords.map((c, i) => (i === 0 ? "M" : "L") + c[0].toFixed(1) + " " + c[1].toFixed(1)).join(" ");
+  const areaD = lineD + ` L ${coords[coords.length-1][0].toFixed(1)} ${(padT+ih).toFixed(1)} L ${coords[0][0].toFixed(1)} ${(padT+ih).toFixed(1)} Z`;
+  const tStart = new Date(valid[0].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const tEnd = new Date(valid[valid.length-1].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img">
+    <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="#252529" stroke-width="1"/>
+    <line x1="${padL}" y1="${padT+ih}" x2="${w-padR}" y2="${padT+ih}" stroke="#252529" stroke-width="1"/>
+    <path d="${areaD}" fill="${strokeColor}" opacity="0.12"/>
+    <path d="${lineD}" fill="none" stroke="${strokeColor}" stroke-width="2"/>
+    <text x="${padL}" y="12" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">Máx ${maxV.toLocaleString("en-US")}</text>
+    <text x="${w-padR}" y="12" text-anchor="end" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">Mín ${minV.toLocaleString("en-US")}</text>
+    <text x="${padL}" y="${h-6}" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${tStart}</text>
+    <text x="${w-padR}" y="${h-6}" text-anchor="end" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${tEnd}</text>
+  </svg>`;
+}
+
 function render(d) {
   lastData = d;
   const q = document.getElementById("filterInput").value.trim().toLowerCase();
+  const vel = d.velocity || {};
+  const subs = d.subscribers || {};
+  const ig = d.integrations || {};
+  const aud = d.audit || {};
+  const up = d.uptime || {};
 
   const badge = document.getElementById("liveBadge");
   badge.textContent = d.is_live ? "EN VIVO" : "OFFLINE";
   badge.classList.toggle("off", !d.is_live);
-  document.getElementById("vidInfo").textContent = d.video_id || "—";
+  document.getElementById("streamTitle").textContent = d.title || "La Casa de Alofoke 3";
+  document.getElementById("vidInfo").textContent = `${d.video_id || "—"}${subs.marathon_day ? " · Día " + subs.marathon_day : ""} · 24/7`;
   document.getElementById("pollTime").textContent = d.last_poll ? `Poll ${fmtTime(d.last_poll)} · ${d.total_chat_actions.toLocaleString("en-US")} msgs` : "Conectando...";
 
   const errB = document.getElementById("errBanner");
   if (d.last_error) { errB.textContent = `Aviso: ${d.last_error}`; errB.classList.add("show"); }
   else { errB.classList.remove("show"); }
 
+  const wLbl = winLabels[d.window || currentWindow] || "Todo";
   const totalUsd = Number(d.total_usd_equiv != null ? d.total_usd_equiv : 0);
-  const otherTot = Object.entries(d.totals_by_currency || {}).filter(([k]) => k !== "USD");
-  const fxSrc = d.fx && d.fx.source ? d.fx.source : "fx";
+  document.getElementById("totalLabel").textContent = `Total USD (${wLbl})`;
   document.getElementById("totalUsd").textContent = money(totalUsd);
-  document.getElementById("otherCurr").textContent = otherTot.length
-    ? "Incl. " + otherTot.map(([k,v]) => `${k} ${v}`).join(" · ") + ` (${fxSrc})`
-    : `${d.total_chat_actions.toLocaleString("en-US")} mensajes leídos`;
+  document.getElementById("otherCurr").textContent = `Neto ~${money(vel.net_est_70)} (70%) · ${money(vel.usd_per_hour)}/h`;
 
   document.getElementById("totalSc").textContent = d.total_superchats.toLocaleString("en-US");
-  document.getElementById("avgSc").textContent = `Promedio ${money(d.total_superchats > 0 ? totalUsd / d.total_superchats : 0)}`;
+  document.getElementById("avgSc").textContent = `Prom ${money(d.total_superchats > 0 ? totalUsd / d.total_superchats : 0)} · ${Number(vel.sc_per_hour || 0).toFixed(1)}/h`;
 
   const lb = d.leaderboard || [];
   const lead = lb[0] && (lb[0].usd > 0 || lb[0].count > 0) ? lb[0] : null;
@@ -2210,27 +3112,25 @@ function render(d) {
   document.getElementById("topDonorGlobal").textContent = gTop ? gTop.author : "—";
   document.getElementById("topDonorSub").textContent = gTop ? `${money(gTop.usd)} · ${gTop.count} SC · ${gTop.primary_participant}` : `${d.total_chat_actions.toLocaleString("en-US")} msgs`;
 
-  const ins = d.alofoke_insults || { total: 0, chat: 0, superchat: 0, recent: [] };
-  document.getElementById("insultTotal").textContent = Number(ins.total || 0).toLocaleString("en-US");
-  document.getElementById("insultSub").textContent = `${ins.chat || 0} chat · ${ins.superchat || 0} SC`;
-
-  const subs = d.subscribers || {};
+  // Live Subscribers KPI
   const subsEl = document.getElementById("subsVal");
   const subsSub = document.getElementById("subsSub");
-  const subsCell = document.getElementById("subsCell");
   if (subs.count) {
     subsEl.textContent = Number(subs.count).toLocaleString("en-US");
-    const dl = Number(subs.delta || 0);
+    const dl = subs.delta_1h != null ? Number(subs.delta_1h) : Number(subs.delta || 0);
+    const dlLbl = subs.delta_1h != null ? "1h" : "sesión";
     const dlTxt = dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0");
-    const dlColor = dl > 0 ? "#4ade80" : (dl < 0 ? "#f87171" : "var(--muted)");
+    const dlColor = dl > 0 ? "var(--ok)" : (dl < 0 ? "var(--bad)" : "var(--muted)");
     const apiTxt = subs.api_count ? `API ${(subs.api_count / 1e6).toFixed(2)}M` : "";
-    const tag = subs.is_estimate ? "est." : "oficial";
-    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> · ${esc(apiTxt)} ${esc(tag)}`;
-    subsCell.title = `Fuente: ${subs.source || "—"} | Vistas: ${subs.views ? Number(subs.views).toLocaleString("en-US") : "—"} | Videos: ${subs.videos || "—"} | Actualizado: ${subs.updated_at || "—"}`;
+    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> (${dlLbl}) · ${esc(apiTxt)} ${subs.is_estimate?"est.":"ofic."}`;
   } else {
     subsEl.textContent = "—";
     subsSub.textContent = subs.error ? "Reintentando..." : "Consultando...";
   }
+
+  const ins = d.alofoke_insults || { total: 0, chat: 0, superchat: 0, recent: [] };
+  document.getElementById("insultTotal").textContent = Number(ins.total || 0).toLocaleString("en-US");
+  document.getElementById("insultSub").textContent = `${ins.chat || 0} chat · ${ins.superchat || 0} SC`;
   document.getElementById("insStatAll").textContent = Number(ins.total || 0).toLocaleString("en-US");
   document.getElementById("insStatChat").textContent = Number(ins.chat || 0).toLocaleString("en-US");
   document.getElementById("insStatSc").textContent = Number(ins.superchat || 0).toLocaleString("en-US");
@@ -2241,6 +3141,7 @@ function render(d) {
     : `<div class="empty">Aún no se han detectado insultos o críticas dirigidas a Alofoke / producción.</div>`;
 
   // Leaderboard
+  document.getElementById("lbTitle").textContent = `TABLA DE POSICIONES · ${wLbl.toUpperCase()}`;
   const maxUsd = Math.max(lead ? lead.usd : 0, 1);
   const filteredLb = lb.filter(x => {
     if (statusFilter === "active" && x.eliminated) return false;
@@ -2264,10 +3165,12 @@ function render(d) {
     const dMax = td ? Math.max(td.usd, 1) : 1;
     const outTag = x.eliminated ? `<span class="out-badge">OUT</span>` : "";
     const whaleTag = isWhale ? `<span class="whale-badge">BALLENA</span>` : "";
-
+    const regionHtml = (x.top_regions && x.top_regions.length)
+      ? `<div class="region-chips">${x.top_regions.map(rg => `<span class="r-chip">${esc(rg.region)} · ${Number(rg.pct).toFixed(0)}%</span>`).join("")}</div>`
+      : "";
     const drawerBody = (x.top_donors && x.top_donors.length)
       ? x.top_donors.map((dn, idx) => `<div class="d-row ${idx === 0 ? "d-first" : ""}"><span class="d-rank">${String(idx+1).padStart(2,"0")}</span><span class="d-author">${esc(dn.author)}</span><div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/dMax*100).toFixed(1):0}%"></div></div><span class="d-sc">${dn.count} SC</span><span class="d-usd">${money(dn.usd)}</span></div>`).join("")
-      : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Aún no hay Super Chats registrados para ${esc(x.participant)}.</div>`;
+      : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin Super Chats en ${esc(wLbl)} para ${esc(x.participant)}.</div>`;
 
     return `<div class="p-item ${isLeader?"leader":(isTop3?"top3":"")} ${x.eliminated?"elim":""} ${isOpen?"open":""}">
       <button class="p-row" type="button" onclick="toggleRow('${esc(x.participant)}')" aria-expanded="${isOpen}">
@@ -2288,6 +3191,7 @@ function render(d) {
           <span>TOP DONADORES · ${esc(x.participant.toUpperCase())}</span>
           <span>Concentración #1: ${whalePct.toFixed(0)}% · ${x.unique_donors||0} cuentas · ${x.chat_mentions||0} menc. chat</span>
         </div>
+        ${regionHtml}
         ${drawerBody}
       </div>
     </div>`;
@@ -2304,39 +3208,51 @@ function render(d) {
   }
   document.getElementById("lbRows").innerHTML = rowsHtml + uHtml;
 
-  // Live Feed
-  const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", emoji: "emoji", aproximado: "aprox.", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
+  // Live Feed (with optional admin Reasignar button)
   const recent = (d.recent || []).filter(s => !q || (s.author||"").toLowerCase().includes(q) || (s.participant||"").toLowerCase().includes(q) || (s.message||"").toLowerCase().includes(q));
-  document.getElementById("feedCount").textContent = `${recent.length} envíos`;
+  document.getElementById("feedCount").textContent = `${recent.length} envíos · ${wLbl}`;
   document.getElementById("feedList").innerHTML = recent.length
     ? recent.map(s => {
         const usdEq = Number(s.usd_equiv != null ? s.usd_equiv : s.amount_val || 0);
         const isFx = (s.currency || "USD").toUpperCase() !== "USD" && usdEq > 0;
         const isLeadTag = lead && s.participant === lead.participant;
         const rTxt = reasonLabels[s.match_reason] || "";
+        const srcTxt = (s.source === "ticker" || s.source === "replay") ? ` · ${s.source}` : "";
+        const isEdit = editingId === s.id;
+        const ovrBtn = ig.admin_enabled ? `<button class="btn-ovr" type="button" onclick="startOverride('${esc(s.id)}')">${isEdit?"cerrar":"reasignar"}</button>` : "";
+        const ovrForm = isEdit
+          ? `<div class="ovr-bar"><select class="ovr-sel" id="ovr_${esc(s.id)}">${PARTICIPANT_OPTIONS.map(p => `<option value="${esc(p)}" ${p===s.participant?"selected":""}>${esc(p)}</option>`).join("")}</select><button class="btn-ovr" type="button" onclick="saveOverride('${esc(s.id)}')">Guardar</button></div>`
+          : "";
         return `<div class="feed-item ${usdEq >= 25 ? "big" : ""}">
           <div class="feed-top">
             <span class="feed-amt">${esc(s.amount_text)}${isFx?` <span style="font-family:var(--font-mono);font-size:11px;font-weight:500;color:var(--muted)">≈ ${money(usdEq)} USD</span>`:""}</span>
-            <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}</span>
+            <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}${esc(srcTxt)}</span>
           </div>
           <div class="feed-mid">
             <span class="feed-author">${esc(s.author)}</span>
             <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
               ${rTxt?`<span style="font-family:var(--font-mono);font-size:9.5px;color:var(--muted)">${esc(rTxt)}</span>`:""}
               <span class="feed-target ${isLeadTag?"lead":""}">${esc(s.participant)}</span>
+              ${ovrBtn}
             </span>
           </div>
           ${s.message ? `<p class="feed-msg">${esc(s.message)}</p>` : ""}
+          ${ovrForm}
         </div>`;
       }).join("")
-    : `<div class="empty">Esperando Super Chats en el directo actual...</div>`;
+    : `<div class="empty">Esperando Super Chats en esta ventana (${esc(wLbl)})...</div>`;
 
-  // Top Donors
+  // Top Donors + Cross-team
   const gList = (d.global_top_donors || []).filter(g => !q || g.author.toLowerCase().includes(q) || g.primary_participant.toLowerCase().includes(q));
   const gMax = gList[0] ? Math.max(gList[0].usd, 1) : 1;
   document.getElementById("globalDonors").innerHTML = gList.length
     ? gList.map((g, i) => `<div class="g-row"><span class="pos">${String(i+1).padStart(2,"0")}</span><div class="g-who"><div class="g-author">${esc(g.author)}</div><div class="g-break">${esc((g.breakdown||[]).map(b=>`${b.participant}: ${money(b.usd)}`).join(" · "))}</div></div><div class="d-track"><div class="d-fill" style="width:${g.usd>0?Math.max(4,g.usd/gMax*100).toFixed(1):0}%;background:${i===0?'var(--accent)':'var(--bar-top)'}"></div></div><span class="d-sc">${g.count} SC</span><span class="d-usd">${money(g.usd)}</span></div>`).join("")
-    : `<div class="empty">Sin donadores registrados todavía.</div>`;
+    : `<div class="empty">Sin donadores registrados en esta ventana.</div>`;
+
+  const cross = (d.anomalies && d.anomalies.cross_team_donors) || [];
+  document.getElementById("crossDonors").innerHTML = cross.length
+    ? cross.map(g => `<div style="padding:10px 22px;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><b>${esc(g.author)}</b> · ${money(g.usd)} (${g.count} SC)<div style="color:var(--muted);font-size:10px;margin-top:2px">${esc(g.breakdown.map(b=>`${b.participant}: ${money(b.usd)}`).join(" · "))}</div></div>`).join("")
+    : `<div class="empty">No hay donadores con envíos a 2+ participantes distintos todavía.</div>`;
 
   const pCards = lb.filter(x => x.count > 0 && (!q || x.participant.toLowerCase().includes(q) || x.top_donors.some(dn => dn.author.toLowerCase().includes(q))));
   document.getElementById("participantDonors").innerHTML = pCards.length
@@ -2346,15 +3262,46 @@ function render(d) {
       }).join("")
     : `<div class="empty">Cuando lleguen Super Chats asignados aparecerán aquí.</div>`;
 
+  // Audience 24/7 View
+  document.getElementById("audSubs").textContent = subs.count ? Number(subs.count).toLocaleString("en-US") : "—";
+  document.getElementById("audSubsMeta").textContent = `API ${subs.api_count ? (subs.api_count/1e6).toFixed(2)+"M" : "—"} · ${subs.source || "—"}`;
+  const sph = subs.subs_per_hour;
+  document.getElementById("audRate").textContent = sph != null ? `${sph>0?"+":""}${sph.toLocaleString("en-US")}/h` : "Calculando";
+  document.getElementById("audMilestone").textContent = (subs.next_milestone && subs.milestone_eta_hours != null)
+    ? `Rumbo a ${(subs.next_milestone/1e6).toFixed(2)}M en ~${subs.milestone_eta_hours}h · Δ24h ${subs.delta_24h!=null?(subs.delta_24h>=0?"+":"")+subs.delta_24h:"—"}`
+    : `Δ sesión ${subs.delta>=0?"+":""}${subs.delta||0} · Δ1h ${subs.delta_1h!=null?(subs.delta_1h>=0?"+":"")+subs.delta_1h:"—"}`;
+  document.getElementById("audLikes").textContent = subs.likes ? Number(subs.likes).toLocaleString("en-US") : "—";
+  document.getElementById("audLikesMeta").textContent = subs.viewers
+    ? `Viewers en vivo: ${Number(subs.viewers).toLocaleString("en-US")} (pico ${subs.viewers_peak || subs.viewers})`
+    : `${subs.likes_per_hour!=null?(subs.likes_per_hour>=0?"+":"")+subs.likes_per_hour+"/h likes · ":""}Viewers ocultos por YouTube/canal`;
+  document.getElementById("audUptime").textContent = `${Number(up.pct_24h != null ? up.pct_24h : 100).toFixed(2)}%`;
+  document.getElementById("audMarathon").textContent = subs.marathon_hours
+    ? `Día ${subs.marathon_day} · ${subs.marathon_hours}h continuas · ${up.gap_count_24h||0} corte(s)`
+    : `${up.gap_count_24h||0} corte(s) >60s en 24h`;
+  document.getElementById("subsChart").innerHTML = renderLineChart(subs.history, "count", "#e10600", "Acumulando muestras de suscriptores (c/25s)...");
+  document.getElementById("likesChart").innerHTML = renderLineChart(subs.history, "likes", "#d4d4d8", "Acumulando muestras de likes del directo...");
+  const days = d.daily_summary || [];
+  document.getElementById("dailyList").innerHTML = days.length
+    ? days.map(dy => `<div class="day-row"><span>${esc(dy.date)}</span><span class="r">${dy.count}</span><span class="r"><b>${money(dy.usd)}</b></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(dy.leader)}</span><span class="r day-hide-m" style="color:var(--muted)">${money(dy.leader_usd)}</span></div>`).join("")
+    : `<div class="empty" style="padding:12px 0">Sin datos diarios todavía.</div>`;
+  const gaps = up.gaps_recent || [];
+  document.getElementById("gapsMeta").textContent = gaps.length ? `${gaps.length} corte(s) registrados` : "100% continuo";
+  document.getElementById("gapsList").innerHTML = gaps.length
+    ? gaps.slice(0, 10).map(g => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><b style="color:var(--bad)">${g.duration_sec}s</b> · ${esc(String(g.ended_at||"").slice(11,19))} UTC · <span style="color:var(--muted)">${esc(g.reason)}</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--ok);padding:10px 0">Sin huecos de conexión mayores a 60s.</div>`;
+
   // Analysis View
   document.getElementById("hourlyChart").innerHTML = renderHourlyChart(d.hourly_series || []);
-  const spikes = d.spikes || [];
-  document.getElementById("spikesList").innerHTML = spikes.length
-    ? spikes.map(sp => `<div style="padding:8px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><b style="color:#fca5a5">${esc(sp.participant)}</b> · ${esc(sp.reason)} <span style="color:var(--muted)">(${fmtTime(sp.timestamp)})</span></div>`).join("")
-    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin picos bruscos detectados en ventanas de 5 minutos.</div>`;
+  const timeline = [...(d.events || [])];
+  if (!timeline.length && (d.spikes || []).length) {
+    (d.spikes || []).forEach(sp => timeline.push({ timestamp: sp.timestamp, kind: "spike", text: `${sp.participant}: ${sp.reason}` }));
+  }
+  document.getElementById("spikesList").innerHTML = timeline.length
+    ? timeline.slice(0, 14).map(ev => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(ev.kind||"evento")}</span> ${esc(ev.text)} <span style="color:var(--muted)">(${fmtTime(ev.timestamp)})</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin picos ni rebases detectados aún en ventanas de 5 min.</div>`;
 
   const off = d.official || {};
-  document.getElementById("offMeta").textContent = off.cut_title ? `Corte oficial: ${off.cut_title} · ${d.total_chat_mentions||0} menc. chat gratis` : (off.error || "Cargando...");
+  document.getElementById("offMeta").textContent = off.cut_title ? `Corte oficial: ${off.cut_title} · ${d.total_chat_mentions||0} menc.` : (off.error || "Cargando...");
   const cmpItems = [...lb].filter(x => x.usd > 0 || x.chat_mentions > 0 || x.official_pts > 0).sort((a,b) => (b.usd - a.usd) || (b.chat_mentions - a.chat_mentions) || (b.official_pts - a.official_pts));
   document.getElementById("cmpRows").innerHTML = cmpItems.slice(0, 26).map(x => `
     <div class="cmp-row">
@@ -2365,9 +3312,14 @@ function render(d) {
       <span class="r">${x.official_pts ? x.official_pts.toLocaleString("en-US") : "—"}</span>
     </div>`).join("");
 
+  const dups = (d.anomalies && d.anomalies.duplicate_bursts) || [];
+  document.getElementById("anomList").innerHTML = dups.length
+    ? dups.map(b => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><b style="color:var(--warn)">${b.count}×</b> (${b.unique_authors} cta · ${money(b.usd)} · ${esc(b.participant)})<div style="color:var(--muted);font-size:10px">${esc(b.msg)}</div></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin mensajes repetidos coordinados (≥3×) en esta ventana.</div>`;
+
   const cbs = d.currency_breakdown || [];
   document.getElementById("currList").innerHTML = cbs.length
-    ? cbs.map(c => `<div class="d-row" style="grid-template-columns:52px minmax(0,1fr) 90px 58px"><span class="d-rank" style="color:var(--ink)">${esc(c.currency)}</span><span class="d-author">${Number(c.original).toLocaleString("en-US",{maximumFractionDigits:2})}</span><span class="d-usd">${money(c.usd_equiv)}</span><span class="d-sc">${Number(c.share_pct).toFixed(1)}%</span></div>`).join("")
+    ? cbs.map(c => `<div class="d-row" style="grid-template-columns:110px minmax(0,1fr) 86px 52px"><span class="d-rank" style="color:var(--ink)">${esc(c.currency)} · ${esc(c.region||"")}</span><span class="d-author">${Number(c.original).toLocaleString("en-US",{maximumFractionDigits:2})}</span><span class="d-usd">${money(c.usd_equiv)}</span><span class="d-sc">${Number(c.share_pct).toFixed(1)}%</span></div>`).join("")
     : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin monedas registradas.</div>`;
 
   const mem = d.memberships || { total: 0, gifted: 0, recent: [] };
@@ -2377,31 +3329,29 @@ function render(d) {
     ? mem.recent.slice(0, 8).map(m => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(m.type)}</span> <b>${esc(m.author)}</b> · <span style="color:var(--muted)">${esc(m.text)}</span></div>`).join("")
     : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted);padding-bottom:6px">Esperando compras o regalos de membresías en el chat en vivo...</div>`;
   const giftSummary = gf.total > 0
-    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--rule);font-family:var(--font-mono);font-size:10.5px;color:var(--muted)">LIVE GIFTS (${gf.total}): ${(gf.top_types||[]).map(t => `${esc(t.gift)} ×${t.count}`).join(" · ")}</div>`
+    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--rule);font-family:var(--font-mono);font-size:10.5px;color:var(--muted)">LIVE GIFTS (${gf.total.toLocaleString("en-US")}): ${(gf.top_types||[]).map(t => `${esc(t.gift)} ×${t.count}`).join(" · ")}</div>`
     : "";
   document.getElementById("memList").innerHTML = memRows + giftSummary;
 
-  const ig = d.integrations || {};
-  const aud = d.audit || {};
   const unconvKeys = Object.keys(aud.unconverted_currencies || {});
   document.getElementById("integGrid").innerHTML = `
+    <div class="st-tile"><div class="k">SUPABASE 24/7</div><div class="v ${ig.supabase?(ig.supabase_error?'bad':'ok'):'off'}">${ig.supabase?(ig.supabase_error?'ERROR':'ACTIVO'):'Pendiente env var'}</div></div>
     <div class="st-tile"><div class="k">MODO DE CHAT</div><div class="v">${esc(aud.chat_mode || "—")}</div></div>
-    <div class="st-tile"><div class="k">TICKER SC RECUPERADOS</div><div class="v">${Number(aud.ticker_superchats || 0)}</div></div>
-    <div class="st-tile"><div class="k">SUSCRIPTORES (FUENTE)</div><div class="v">${esc(subs.source || "—")}</div></div>
-    <div class="st-tile"><div class="k">SUPABASE (POSTGRES)</div><div class="v ${ig.supabase?'':'off'}">${ig.supabase ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
-    <div class="st-tile"><div class="k">TELEGRAM / DISCORD</div><div class="v ${(ig.telegram||ig.discord)?'':'off'}">${ig.telegram?'TG ':''}${ig.discord?'DC':''}${(!ig.telegram&&!ig.discord)?'Pendiente':''}</div></div>
-    <div class="st-tile"><div class="k">AUTO-CAMBIO DIRECTO</div><div class="v">${(d.stream_history||[]).length} stream(s) · c/4 min</div></div>
-    <div class="st-tile"><div class="k">ALERTA MONTO MÍN.</div><div class="v">$${Number(ig.alert_min_usd||50).toFixed(0)} USD · ${ig.alerts_sent||0} enviadas</div></div>
-    <div class="st-tile"><div class="k">FX EN VIVO</div><div class="v">${esc(fxSrc)}${unconvKeys.length?` · Sin conv: ${esc(unconvKeys.join(","))}`:''}</div></div>`;
+    <div class="st-tile"><div class="k">TICKER / REPLAY SC</div><div class="v">${Number(aud.ticker_superchats||0)} / ${Number(aud.replay_superchats||0)}</div></div>
+    <div class="st-tile"><div class="k">UPTIME 24H</div><div class="v ${Number(up.pct_24h||100)>=98?'ok':'bad'}">${Number(up.pct_24h!=null?up.pct_24h:100).toFixed(2)}%</div></div>
+    <div class="st-tile"><div class="k">TELEGRAM / DISCORD</div><div class="v ${(ig.telegram||ig.discord)?'ok':'off'}">${ig.telegram?'TG ':''}${ig.discord?'DC':''}${(!ig.telegram&&!ig.discord)?'Pendiente':''}</div></div>
+    <div class="st-tile"><div class="k">ADMIN / OVERRIDES</div><div class="v">${ig.admin_enabled?'ACTIVO':'Bloqueado'} · ${Number(aud.overrides_count||0)}</div></div>
+    <div class="st-tile"><div class="k">FX EN VIVO</div><div class="v">${esc((d.fx&&d.fx.source)||"—")}${unconvKeys.length?` · Sin conv: ${esc(unconvKeys.join(","))}`:''}</div></div>
+    <div class="st-tile"><div class="k">ALERTAS / DIGEST 1H</div><div class="v">${Number(ig.alerts_sent||0)} env · ${ig.hourly_digest?'ON':'OFF'}</div></div>`;
   const rcEntries = Object.entries(aud.reason_counts || {}).sort((a,b) => b[1] - a[1]);
   document.getElementById("auditReasons").innerHTML = rcEntries.length
-    ? `Auditoría de clasificación: ${rcEntries.map(([k,v]) => `<b style="color:var(--ink)">${esc(reasonLabels[k]||k)}</b> ${v}`).join(" · ")} · Sin asignar c/texto: <b style="color:${(aud.unassigned_with_text||0)>0?'#fca5a5':'var(--ink)'}">${aud.unassigned_with_text||0}</b> · <a href="/api/audit" target="_blank" style="color:var(--ink-soft);text-decoration:underline">/api/audit</a>`
+    ? `Clasificación (${wLbl}): ${rcEntries.map(([k,v]) => `<b style="color:var(--ink)">${esc(reasonLabels[k]||k)}</b> ${v}`).join(" · ")} · Sin asignar c/texto: <b style="color:${(aud.unassigned_with_text||0)>0?'#fca5a5':'var(--ink)'}">${aud.unassigned_with_text||0}</b> · <a href="/api/audit" target="_blank" style="color:var(--ink-soft);text-decoration:underline">/api/audit</a>`
     : "";
 }
 
 async function refresh() {
   try {
-    const r = await fetch("/api/stats", { cache: "no-store" });
+    const r = await fetch(`/api/stats?window=${encodeURIComponent(currentWindow)}`, { cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     render(await r.json());
   } catch (e) {
@@ -2418,36 +3368,123 @@ setInterval(refresh, 5000);
 </html>
 """
 
+OVERLAY_HTML = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Alofoke 3 · Overlay OBS</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: transparent; color: #f3f3f1; font-family: 'IBM Plex Mono', monospace; padding: 12px; }
+  body.dark { background: #09090b; }
+  .card { width: 340px; background: rgba(12,12,14,0.88); border: 1px solid #2b2b32; border-top: 3px solid #e10600; padding: 12px 14px; }
+  .hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .live { background: #e10600; color: #fff; font-family: 'Barlow Condensed', sans-serif; font-weight: 800; font-size: 13px; letter-spacing: 0.08em; padding: 2px 7px; }
+  .meta { font-size: 10px; color: #a1a1aa; }
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border-bottom: 1px solid #26262c; padding-bottom: 8px; margin-bottom: 8px; }
+  .kl { font-size: 9px; color: #a1a1aa; }
+  .kv { font-family: 'Barlow Condensed', sans-serif; font-size: 26px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .row { display: grid; grid-template-columns: 20px 1fr 74px; gap: 6px; align-items: center; font-size: 11px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06); position: relative; }
+  .row:last-child { border-bottom: none; }
+  .bar { height: 3px; background: #232329; grid-column: 2 / -1; margin-top: 2px; }
+  .fill { height: 100%; background: #a1a1aa; }
+  .row.first .fill { background: #e10600; }
+  .pos { font-family: 'Barlow Condensed', sans-serif; font-weight: 800; font-size: 15px; color: #8a8a93; }
+  .row.first .pos { color: #fff; }
+  .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .usd { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="hd"><span class="live" id="ovLive">EN VIVO</span><span class="meta" id="ovTitle">ALOFOKE 3 · 24/7</span></div>
+  <div class="kpis">
+    <div><div class="kl">SUPER CHATS (USD)</div><div class="kv" id="ovUsd">$0.00</div></div>
+    <div><div class="kl">SUSCRIPTORES</div><div class="kv" id="ovSubs">—</div></div>
+  </div>
+  <div id="ovRows"></div>
+</div>
+<script>
+if (new URLSearchParams(location.search).get("bg") === "dark") document.body.classList.add("dark");
+const esc = s => String(s==null?"":s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money = v => "$" + Number(v||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+async function tick() {
+  try {
+    const d = await (await fetch("/api/stats?window=24h", { cache: "no-store" })).json();
+    document.getElementById("ovLive").textContent = d.is_live ? "EN VIVO" : "OFFLINE";
+    document.getElementById("ovTitle").textContent = (d.subscribers && d.subscribers.marathon_day ? "DÍA " + d.subscribers.marathon_day + " · " : "") + "24H";
+    document.getElementById("ovUsd").textContent = money(d.total_usd_equiv);
+    document.getElementById("ovSubs").textContent = d.subscribers && d.subscribers.count ? Number(d.subscribers.count).toLocaleString("en-US") : "—";
+    const top = (d.leaderboard || []).slice(0, 5);
+    const maxV = Math.max(top[0] ? top[0].usd : 0, 1);
+    document.getElementById("ovRows").innerHTML = top.map((x, i) => `
+      <div class="row ${i===0?"first":""}">
+        <span class="pos">${i+1}</span>
+        <span class="nm">${esc(x.participant)}</span>
+        <span class="usd">${money(x.usd)}</span>
+        <div class="bar"><div class="fill" style="width:${x.usd>0?Math.max(3,x.usd/maxV*100).toFixed(1):0}%"></div></div>
+      </div>`).join("");
+  } catch (_) {}
+}
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>
+"""
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _is_admin(self):
+        if not ADMIN_TOKEN:
+            return False
+        tok = self.headers.get("X-Admin-Token", "").strip()
+        if not tok:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+        return bool(tok) and hmac.compare_digest(tok, ADMIN_TOKEN)
+
     def do_GET(self):
-        if self.path.startswith("/api/stats"):
-            body = json.dumps(build_stats(), ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path.startswith("/api/audit"):
-            st = build_stats()
-            audit_payload = {
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        window = (qs.get("window", ["all"])[0] or "all").lower()
+        vid = (qs.get("video_id", [None])[0] or None)
+
+        if path == "/api/stats":
+            self._send_json(200, build_stats(window=window, video_id=vid))
+        elif path == "/api/audit":
+            st = build_stats(window=window, video_id=vid)
+            self._send_json(200, {
                 "video_id": st["video_id"],
+                "title": st["title"],
+                "window": st["window"],
                 "total_superchats": st["total_superchats"],
+                "total_superchats_all": st["total_superchats_all"],
                 "total_usd_equiv": st["total_usd_equiv"],
+                "velocity": st["velocity"],
                 "subscribers": st["subscribers"],
+                "uptime": st["uptime"],
+                "anomalies": st["anomalies"],
+                "daily_summary": st["daily_summary"],
                 "audit": st["audit"],
                 "gifts": st["gifts"],
+                "integrations": st["integrations"],
                 "fx": st["fx"],
-            }
-            body = json.dumps(audit_payload, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path.startswith("/api/export.csv"):
+            })
+        elif path == "/api/export.csv":
             body = build_csv()
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
@@ -2455,7 +3492,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/health":
+        elif path == "/overlay":
+            body = OVERLAY_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/health":
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
@@ -2467,6 +3512,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/api/admin/override", "/api/admin/backfill"):
+            self._send_json(404, {"error": "not_found"})
+            return
+        if not self._is_admin():
+            self._send_json(403, {"error": "forbidden", "hint": "Configure ADMIN_TOKEN env var and pass X-Admin-Token header."})
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length", "0")), 16384)
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+            body = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            self._send_json(400, {"error": "invalid_json"})
+            return
+
+        if parsed.path == "/api/admin/override":
+            sc_id = (body.get("id") or "").strip()
+            participant = (body.get("participant") or "").strip()
+            note = (body.get("note") or "").strip()
+            if not sc_id or not participant:
+                self._send_json(400, {"error": "id_and_participant_required"})
+                return
+            try:
+                found = apply_manual_override(sc_id, participant, note)
+                self._send_json(200, {"ok": True, "id": sc_id, "participant": participant, "updated_in_memory": found})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+        else:
+            vid = (body.get("video_id") or "").strip()
+            if not vid:
+                with STATE_LOCK:
+                    vid = STATE["video_id"] or FALLBACK_VIDEO_ID
+            threading.Thread(target=backfill_replay, args=(vid,), daemon=True).start()
+            self._send_json(202, {"ok": True, "video_id": vid, "status": "started"})
 
     def log_message(self, format, *args):
         return
@@ -2481,6 +3562,8 @@ if __name__ == "__main__":
     t.start()
     ts = threading.Thread(target=subscriber_loop, daemon=True)
     ts.start()
+    td = threading.Thread(target=digest_loop, daemon=True)
+    td.start()
     with ThreadedTCPServer(("0.0.0.0", PORT), Handler) as httpd:
-        print(f"Alofoke Super Chat Tracker listening on port {PORT}", flush=True)
+        print(f"Alofoke Super Chat Tracker 24/7 listening on port {PORT}", flush=True)
         httpd.serve_forever()

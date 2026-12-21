@@ -9,6 +9,7 @@ import time
 import urllib.request
 
 CHANNEL_LIVE_URL = os.environ.get("YT_LIVE_URL", "https://www.youtube.com/@Alofokeradioshow/live")
+FALLBACK_VIDEO_ID = os.environ.get("YT_VIDEO_ID", "Dxi1CRQMQZo")
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 LOG_FILE = os.path.join(DATA_DIR, "superchats.jsonl")
@@ -132,6 +133,12 @@ def discover_live():
             title = title_m.group(1).replace(" - YouTube", "") if title_m else "En Vivo"
             if '"isLive":true' in vhtml:
                 return vid, title, True
+    if FALLBACK_VIDEO_ID:
+        vhtml = http_get(f"https://www.youtube.com/watch?v={FALLBACK_VIDEO_ID}")
+        if '"isLive":true' in vhtml:
+            title_m = re.search(r"<title>(.*?)</title>", vhtml)
+            title = title_m.group(1).replace(" - YouTube", "") if title_m else "En Vivo"
+            return FALLBACK_VIDEO_ID, title, True
     return None, "Sin directo activo", False
 
 
@@ -346,6 +353,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/stats"):
             body = json.dumps(build_stats(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/api/debug"):
+            dbg = {}
+            try:
+                h = http_get(f"https://www.youtube.com/live_chat?v={FALLBACK_VIDEO_ID}")
+                dbg = {
+                    "len": len(h),
+                    "has_api_key": '"INNERTUBE_API_KEY"' in h,
+                    "has_cont": '"continuation"' in h,
+                    "bot_check": ("confirm you’re not a bot" in h.lower() or "confirm you're not a bot" in h.lower() or "consent.youtube.com" in h.lower()),
+                }
+            except Exception as exc:
+                dbg = {"error": str(exc)}
+            body = json.dumps(dbg, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

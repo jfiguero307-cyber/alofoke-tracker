@@ -26,16 +26,16 @@ HEADERS = {
 }
 
 PARTICIPANTS = [
-    ("Edward Cruz", ["edward", "eduard", "edwardcruz"], ["teamedward", "edwardcruz"]),
-    ("Pouzi", ["pouzi", "pouzii", "pou"], ["teampou", "pouzii", "pouzi"]),
+    ("Edward Cruz", ["edward", "eduard", "edwar", "eduar", "eduwar", "edwardcruz", "eduardcruz"], ["teamedward", "teamedwar", "teameduar", "teameduwar", "edwardcruz"]),
+    ("Pouzi", ["pouzi", "pouzii", "pousi", "pou"], ["teampou", "teampouzi", "teampouzii", "teampousi", "pouzi", "pouzii"]),
     ("Bororo", ["bororo"], ["teambororo", "veloahibororo"]),
-    ("Valu Valcarcel", ["valu", "vanessa", "valcarcel"], ["teamvalu", "teamvanessa", "valuvalcarcel"]),
-    ("Placi", ["placi"], ["teamplaci", "placioficial"]),
+    ("Valu Valcarcel", ["valu", "vanessa", "valcarcel", "valucita"], ["teamvalu", "teamvanessa", "valuvalcarcel"]),
+    ("Placi", ["placi", "plasi"], ["teamplaci", "teamplasi", "placioficial"]),
     ("Davis Flow", ["davis"], ["teamdavis", "davisflow", "eldavisflow"]),
     ("Kerry Kambell", ["kerry", "kambell"], ["teamkerry", "kerrykambell"]),
     ("Hector Poncelas", ["hector", "poncelas"], ["teamhector", "hponcelas", "poncelas"]),
     ("Alondra Carvajal", ["alondra", "londy"], ["teamalondra", "teamlondy", "alondracarvajal"]),
-    ("Andrea Valdiri", ["valdiri", "valdiris", "andrea"], ["teamvaldiri", "teamandrea", "andreavaldiri"]),
+    ("Andrea Valdiri", ["valdiri", "valdiris", "valdi", "andrea"], ["teamvaldiri", "teamvaldi", "teamandrea", "andreavaldiri"]),
     ("Nesi PR", ["nesi"], ["teamnesi", "nesipr"]),
     ("Genesis Escorihuela", ["genesis", "escorihuela"], ["teamgenesis", "genesisescorihuela"]),
     ("Serpiente Venenosa", ["serpiente", "venenosa"], ["teamserpiente", "serpientevenenosa"]),
@@ -45,6 +45,18 @@ PARTICIPANTS = [
 ]
 
 PARTICIPANT_NAMES = [p[0] for p in PARTICIPANTS]
+
+FX_LOCK = threading.Lock()
+FX_STATE = {
+    "rates": {
+        "USD": 1.0, "EUR": 0.936057, "BRL": 5.676671, "GBP": 0.782327,
+        "DOP": 61.462936, "MXN": 20.096388, "COP": 3458.921718,
+        "CAD": 1.43, "ARS": 1020.0, "CLP": 990.0, "PEN": 3.73,
+    },
+    "source": "static-fallback",
+    "updated_at": None,
+    "last_fetch_ts": 0.0,
+}
 
 STATE_LOCK = threading.Lock()
 STATE = {
@@ -122,43 +134,146 @@ def parse_amount(amount_str):
     return val, currency
 
 
-def match_participant(message):
-    if not message:
-        return "Sin asignar"
+def refresh_fx_rates(force=False):
+    now = time.time()
+    with FX_LOCK:
+        if not force and (now - FX_STATE["last_fetch_ts"]) < 3600 and FX_STATE["updated_at"]:
+            return
+    sources = [
+        ("open.er-api.com", "https://open.er-api.com/v6/latest/USD", "erapi"),
+        ("jsdelivr-currency-api", "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json", "fawaz"),
+        ("pagesdev-currency-api", "https://latest.currency-api.pages.dev/v1/currencies/usd.json", "fawaz"),
+    ]
+    for src_name, url, kind in sources:
+        try:
+            raw = http_get(url)
+            data = json.loads(raw)
+            parsed = {}
+            updated = None
+            if kind == "erapi" and data.get("result") == "success" and isinstance(data.get("rates"), dict):
+                parsed = {str(k).upper(): float(v) for k, v in data["rates"].items() if isinstance(v, (int, float)) and v > 0}
+                updated = data.get("time_last_update_utc")
+            elif kind == "fawaz" and isinstance(data.get("usd"), dict):
+                parsed = {str(k).upper(): float(v) for k, v in data["usd"].items() if isinstance(v, (int, float)) and v > 0}
+                updated = data.get("date")
+            if parsed and "EUR" in parsed and "BRL" in parsed and "DOP" in parsed:
+                parsed["USD"] = 1.0
+                with FX_LOCK:
+                    FX_STATE["rates"] = parsed
+                    FX_STATE["source"] = src_name
+                    FX_STATE["updated_at"] = updated or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    FX_STATE["last_fetch_ts"] = now
+                return
+        except Exception:
+            continue
+    with FX_LOCK:
+        FX_STATE["last_fetch_ts"] = now - 3300  # retry in 5 min if all failed
+
+
+def convert_to_usd(amount_val, currency):
+    if amount_val is None:
+        return 0.0, 0.0
+    curr = (currency or "USD").upper()
+    if curr == "USD":
+        return round(float(amount_val), 2), 1.0
+    with FX_LOCK:
+        rate_per_usd = FX_STATE["rates"].get(curr)
+    if rate_per_usd and rate_per_usd > 0:
+        usd_val = round(float(amount_val) / float(rate_per_usd), 2)
+        rate_to_usd = round(1.0 / float(rate_per_usd), 6)
+        return usd_val, rate_to_usd
+    return 0.0, 0.0
+
+
+def classify_participant(message):
+    if not message or not re.search(r"[a-zA-Z0-9]", message):
+        return "Sin asignar", "vacio"
+
     low = strip_accents(message.lower())
+    spaced = re.sub(r"[^a-z0-9]+", " ", low)
     compact = re.sub(r"[^a-z0-9]", "", low)
-    best_name = None
-    best_pos = 10**9
 
+    # Pass 1a: Explicit #Team<name> or "team <name>" (highest intent priority)
+    team_hits = []
     for name, word_kws, tag_kws in PARTICIPANTS:
+        earliest = 10**9
         for kw in word_kws:
-            m = re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", low)
-            if m and m.start() < best_pos:
-                best_pos = m.start()
-                best_name = name
+            m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw) + r"(?![a-z0-9])", low)
+            if m and m.start() < earliest:
+                earliest = m.start()
         for tk in tag_kws:
-            pos = compact.find(tk)
-            if pos != -1 and (pos * 1) < best_pos and best_name is None:
-                best_pos = pos
-                best_name = name
-            elif pos != -1:
-                m2 = re.search(re.escape(tk), re.sub(r"[^a-z0-9]", " ", low))
-                if m2 and m2.start() < best_pos:
-                    best_pos = m2.start()
-                    best_name = name
+            if tk.startswith("team"):
+                m = re.search(re.escape(tk), spaced)
+                if m and m.start() < earliest:
+                    earliest = m.start()
+                elif tk in compact:
+                    pos = compact.find(tk)
+                    if pos < earliest:
+                        earliest = pos
+        if earliest < 10**9:
+            team_hits.append((earliest, name))
+    if team_hits:
+        team_hits.sort(key=lambda x: x[0])
+        return team_hits[0][1], "team"
 
-    if best_name:
-        return best_name
-
-    # Second pass for hashtag forms like #TeamEdward inside joined text
-    for name, word_kws, tag_kws in PARTICIPANTS:
-        for tk in tag_kws:
-            if tk in compact:
-                return name
+    # Pass 1b: Explicit positive support phrases (excluding attacks/negations)
+    support_hits = []
+    for name, word_kws, _ in PARTICIPANTS:
+        earliest = 10**9
         for kw in word_kws:
-            if len(kw) >= 4 and ("team" + kw) in compact:
-                return name
-    return "Sin asignar"
+            kw_re = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
+            # e.g. "para valu", "arriba pouzi", "apoyo total para valu", "firme con edward", "fuerza bororo"
+            pat = r"(?:(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|firme\s+con|fuerza|dale|gana|vamos\s+(?:con|arriba))\s+)" + kw_re
+            for m in re.finditer(pat, spaced):
+                ctx_before = spaced[max(0, m.start() - 28):m.start()]
+                if re.search(r"\b(?:no|nunca|ni|jamas)\b", ctx_before):
+                    continue
+                if m.start() < earliest:
+                    earliest = m.start()
+        if earliest < 10**9:
+            support_hits.append((earliest, name))
+    if support_hits:
+        support_hits.sort(key=lambda x: x[0])
+        return support_hits[0][1], "apoyo"
+
+    # Pass 2: General mentions with negative-context filtering and anti-gossip multi-mention guard
+    mentioned = {}
+    negated = set()
+    for name, word_kws, _ in PARTICIPANTS:
+        positions = []
+        for kw in word_kws:
+            for m in re.finditer(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", spaced):
+                positions.append((m.start(), m.end()))
+        if not positions:
+            continue
+        is_neg_all = True
+        for st, en in positions:
+            before = spaced[max(0, st - 30):st]
+            after = spaced[en:min(len(spaced), en + 30)]
+            neg_hit = bool(
+                re.search(r"\b(?:fuera|contra|saquen\s+a|eliminen\s+a|odian?\s+a|no\s+crean\s+(?:a|en)|no\s+apoyen\s+a|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|por)\s*$", before)
+                or re.search(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b", after)
+            )
+            if not neg_hit:
+                is_neg_all = False
+        if is_neg_all:
+            negated.add(name)
+        else:
+            mentioned[name] = min(p[0] for p in positions)
+
+    if len(mentioned) == 0:
+        if negated:
+            return "Sin asignar", "negativo"
+        return "Sin asignar", "sin_nombre"
+    if len(mentioned) >= 2:
+        return "Sin asignar", "multi_mencion"
+    only_name = next(iter(mentioned.keys()))
+    return only_name, "mencion_unica"
+
+
+def match_participant(message):
+    name, _ = classify_participant(message)
+    return name
 
 
 def _load_jsonl(path):
@@ -178,7 +293,9 @@ def _load_jsonl(path):
                 if val > 0:
                     item["amount_val"] = val
                     item["currency"] = curr
-                item["participant"] = match_participant(item.get("message", ""))
+                p_name, p_reason = classify_participant(item.get("message", ""))
+                item["participant"] = p_name
+                item["match_reason"] = p_reason
                 STATE["seen_ids"].add(sid)
                 STATE["superchats"].append(item)
             except json.JSONDecodeError:
@@ -240,9 +357,11 @@ def get_chat_init(video_id):
 
 
 def tracker_loop():
+    refresh_fx_rates(force=True)
     load_existing()
     while True:
         try:
+            refresh_fx_rates(force=False)
             vid, title, is_live = discover_live()
             with STATE_LOCK:
                 STATE["video_id"] = vid
@@ -278,6 +397,7 @@ def tracker_loop():
                     STATE["last_poll"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                     STATE["total_chat_actions"] += len(actions)
 
+                refresh_fx_rates(force=False)
                 for act in actions:
                     item = act.get("addChatItemAction", {}).get("item", {})
                     r = item.get("liveChatPaidMessageRenderer")
@@ -300,7 +420,7 @@ def tracker_loop():
                     runs = r.get("message", {}).get("runs", [])
                     msg = "".join(run.get("text", "") for run in runs)
                     val, curr = parse_amount(amt_text)
-                    participant = match_participant(msg)
+                    participant, match_reason = classify_participant(msg)
 
                     entry = {
                         "id": sid,
@@ -312,6 +432,7 @@ def tracker_loop():
                         "amount_val": val,
                         "currency": curr,
                         "participant": participant,
+                        "match_reason": match_reason,
                         "message": msg,
                     }
                     with STATE_LOCK:
@@ -342,48 +463,68 @@ def tracker_loop():
 
 
 def build_stats():
+    with FX_LOCK:
+        fx_source = FX_STATE["source"]
+        fx_updated = FX_STATE["updated_at"]
+        fx_rates_preview = {k: round(FX_STATE["rates"][k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP") if k in FX_STATE["rates"]}
+
     with STATE_LOCK:
         scs = list(STATE["superchats"])
         totals_by_currency = {}
+        total_usd_equiv = 0.0
+        unconverted = {}
         by_participant = {
             name: {"count": 0, "usd": 0.0, "other": {}, "donors": {}}
             for name in PARTICIPANT_NAMES
         }
         unassigned = {"count": 0, "usd": 0.0, "other": {}, "donors": {}}
         global_donors = {}
+        enriched_recent = []
 
         for s in scs:
             p = s.get("participant", "Sin asignar")
             author = s.get("author") or "Anónimo"
-            c = s.get("currency", "USD")
+            c = (s.get("currency") or "USD").upper()
             v = float(s.get("amount_val", 0.0))
             ts = s.get("timestamp", "")
+            usd_eq, fx_rate = convert_to_usd(v, c)
+            reason = s.get("match_reason", "")
 
             totals_by_currency[c] = round(totals_by_currency.get(c, 0.0) + v, 2)
+            if usd_eq > 0 or c == "USD":
+                total_usd_equiv = round(total_usd_equiv + usd_eq, 2)
+            else:
+                unconverted[c] = round(unconverted.get(c, 0.0) + v, 2)
+
             bucket = by_participant[p] if p in by_participant else unassigned
             bucket["count"] += 1
             if c == "USD":
-                bucket["usd"] = round(bucket["usd"] + v, 2)
+                bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
             else:
+                bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
                 bucket["other"][c] = round(bucket["other"].get(c, 0.0) + v, 2)
 
             d = bucket["donors"].setdefault(author, {"count": 0, "usd": 0.0, "other": {}, "last_time": ts})
             d["count"] += 1
             d["last_time"] = ts
-            if c == "USD":
-                d["usd"] = round(d["usd"] + v, 2)
-            else:
+            d["usd"] = round(d["usd"] + usd_eq, 2)
+            if c != "USD":
                 d["other"][c] = round(d["other"].get(c, 0.0) + v, 2)
 
             gd = global_donors.setdefault(author, {"count": 0, "usd": 0.0, "other": {}, "last_time": ts, "by_p": {}})
             gd["count"] += 1
             gd["last_time"] = ts
-            if c == "USD":
-                gd["usd"] = round(gd["usd"] + v, 2)
-                gd["by_p"][p] = round(gd["by_p"].get(p, 0.0) + v, 2)
-            else:
+            gd["usd"] = round(gd["usd"] + usd_eq, 2)
+            gd["by_p"][p] = round(gd["by_p"].get(p, 0.0) + usd_eq, 2)
+            if c != "USD":
                 gd["other"][c] = round(gd["other"].get(c, 0.0) + v, 2)
-                gd["by_p"].setdefault(p, 0.0)
+
+            enriched_recent.append({
+                **s,
+                "usd_equiv": usd_eq,
+                "fx_rate_to_usd": fx_rate,
+                "match_reason": reason,
+            })
 
         def format_donors(dmap, limit=10):
             items = sorted(dmap.items(), key=lambda kv: (kv[1]["usd"], kv[1]["count"], kv[0].lower()), reverse=True)
@@ -398,7 +539,7 @@ def build_stats():
                 for author, info in items[:limit]
             ]
 
-        total_usd_all = round(totals_by_currency.get("USD", 0.0), 2)
+        total_usd_all = round(total_usd_equiv, 2)
         ranked = []
         for name, info in by_participant.items():
             donors_list = format_donors(info["donors"], limit=10)
@@ -449,11 +590,18 @@ def build_stats():
             "last_error": STATE["last_error"],
             "total_chat_actions": STATE["total_chat_actions"],
             "total_superchats": len(scs),
+            "total_usd_equiv": total_usd_all,
             "totals_by_currency": totals_by_currency,
+            "unconverted_currencies": unconverted,
+            "fx": {
+                "source": fx_source,
+                "updated_at": fx_updated,
+                "rates_per_usd": fx_rates_preview,
+            },
             "leaderboard": ranked,
             "unassigned": unassigned_summary,
             "global_top_donors": global_top,
-            "recent": list(reversed(scs[-100:])),
+            "recent": list(reversed(enriched_recent[-100:])),
         }
 
 
@@ -463,8 +611,11 @@ def build_csv():
     buf = io.StringIO()
     buf.write("\ufeff")
     w = csv.writer(buf)
-    w.writerow(["timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "participant", "message"])
+    w.writerow(["timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "fx_rate_to_usd", "usd_equiv", "participant", "match_reason", "message"])
     for s in scs:
+        c = (s.get("currency") or "USD").upper()
+        v = float(s.get("amount_val", 0.0))
+        usd_eq, fx_rate = convert_to_usd(v, c)
         w.writerow([
             s.get("timestamp", ""),
             s.get("video_id", ""),
@@ -472,8 +623,11 @@ def build_csv():
             s.get("author", ""),
             s.get("amount_text", ""),
             s.get("amount_val", 0),
-            s.get("currency", ""),
+            c,
+            fx_rate,
+            usd_eq,
             s.get("participant", ""),
+            s.get("match_reason", ""),
             s.get("message", ""),
         ])
     return buf.getvalue().encode("utf-8")
@@ -1035,7 +1189,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <section class="summary-strip" aria-label="Resumen en vivo">
     <div class="sum-cell">
-      <span class="sum-label">Total Super Chats (USD)</span>
+      <span class="sum-label">Total equivalente (USD)</span>
       <div class="sum-val" id="totalUsd">$0.00</div>
       <span class="sum-sub" id="otherCurr">Esperando envíos</span>
     </div>
@@ -1170,11 +1324,12 @@ function render(d) {
   if (d.last_error) { errB.textContent = `Aviso: ${d.last_error}`; errB.classList.add("show"); }
   else { errB.classList.remove("show"); }
 
-  const totalUsd = Number((d.totals_by_currency && d.totals_by_currency.USD) || 0);
+  const totalUsd = Number(d.total_usd_equiv != null ? d.total_usd_equiv : ((d.totals_by_currency && d.totals_by_currency.USD) || 0));
   const otherTot = Object.entries(d.totals_by_currency || {}).filter(([k]) => k !== "USD");
+  const fxSrc = d.fx && d.fx.source ? d.fx.source : "fx";
   document.getElementById("totalUsd").textContent = money(totalUsd);
   document.getElementById("otherCurr").textContent = otherTot.length
-    ? "Otras: " + otherTot.map(([k,v]) => `${k} ${v}`).join(" · ")
+    ? "Incl. " + otherTot.map(([k,v]) => `${k} ${v}`).join(" · ") + ` (FX: ${fxSrc})`
     : `${d.total_chat_actions.toLocaleString("en-US")} mensajes leídos`;
 
   document.getElementById("totalSc").textContent = d.total_superchats.toLocaleString("en-US");
@@ -1300,19 +1455,26 @@ function render(d) {
       || (s.message || "").toLowerCase().includes(q);
   });
   document.getElementById("feedCount").textContent = `${recent.length} envíos`;
+  const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
   document.getElementById("feedList").innerHTML = recent.length
     ? recent.map(s => {
-        const isBig = Number(s.amount_val || 0) >= 25;
+        const usdEq = Number(s.usd_equiv != null ? s.usd_equiv : s.amount_val || 0);
+        const isFx = (s.currency || "USD").toUpperCase() !== "USD" && usdEq > 0;
+        const isBig = usdEq >= 25;
         const isLeadTag = lead && s.participant === lead.participant;
+        const rTxt = reasonLabels[s.match_reason] || "";
         return `
           <div class="feed-item ${isBig ? "big" : ""}">
             <div class="feed-top">
-              <span class="feed-amt">${esc(s.amount_text)}</span>
+              <span class="feed-amt">${esc(s.amount_text)}${isFx ? ` <span style="font-family:var(--font-mono);font-size:11px;font-weight:500;color:var(--muted)">≈ ${money(usdEq)} USD</span>` : ""}</span>
               <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}</span>
             </div>
             <div class="feed-mid">
               <span class="feed-author">${esc(s.author)}</span>
-              <span class="feed-target ${isLeadTag ? "lead" : ""}">${esc(s.participant)}</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+                ${rTxt ? `<span style="font-family:var(--font-mono);font-size:9.5px;color:var(--muted)">${esc(rTxt)}</span>` : ""}
+                <span class="feed-target ${isLeadTag ? "lead" : ""}">${esc(s.participant)}</span>
+              </span>
             </div>
             ${s.message ? `<p class="feed-msg">${esc(s.message)}</p>` : ""}
           </div>`;

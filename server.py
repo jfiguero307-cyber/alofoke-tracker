@@ -26,22 +26,86 @@ HEADERS = {
 }
 
 PARTICIPANTS = [
-    ("Edward Cruz", ["edward", "eduard", "edwar", "eduar", "eduwar", "edwardcruz", "eduardcruz"], ["teamedward", "teamedwar", "teameduar", "teameduwar", "edwardcruz"]),
-    ("Pouzi", ["pouzi", "pouzii", "pousi", "pou"], ["teampou", "teampouzi", "teampouzii", "teampousi", "pouzi", "pouzii"]),
-    ("Bororo", ["bororo"], ["teambororo", "veloahibororo"]),
-    ("Valu Valcarcel", ["valu", "vanessa", "valcarcel", "valucita"], ["teamvalu", "teamvanessa", "valuvalcarcel"]),
-    ("Placi", ["placi", "plasi"], ["teamplaci", "teamplasi", "placioficial"]),
-    ("Davis Flow", ["davis"], ["teamdavis", "davisflow", "eldavisflow"]),
-    ("Kerry Kambell", ["kerry", "kambell"], ["teamkerry", "kerrykambell"]),
-    ("Hector Poncelas", ["hector", "poncelas"], ["teamhector", "hponcelas", "poncelas"]),
-    ("Alondra Carvajal", ["alondra", "londy"], ["teamalondra", "teamlondy", "alondracarvajal"]),
-    ("Andrea Valdiri", ["valdiri", "valdiris", "valdi", "andrea"], ["teamvaldiri", "teamvaldi", "teamandrea", "andreavaldiri"]),
-    ("Nesi PR", ["nesi"], ["teamnesi", "nesipr"]),
-    ("Genesis Escorihuela", ["genesis", "escorihuela"], ["teamgenesis", "genesisescorihuela"]),
-    ("Serpiente Venenosa", ["serpiente", "venenosa"], ["teamserpiente", "serpientevenenosa"]),
-    ("Masha", ["masha"], ["teammasha", "lamasha"]),
-    ("Manuel Conet", ["manuel", "conet"], ["teammanuel", "teamconet", "manuelconet"]),
-    ("Carlos Montesquieu", ["montesquieu", "carlos"], ["teammontesquieu", "teamcarlos", "carlosmontesquieu"]),
+    (
+        "Edward Cruz",
+        ["edward", "eduard", "edwar", "eduar", "eduwar", "edwardcruz", "eduardcruz", "edwardmusic", "chucky33"],
+        ["teamedward", "teameduard", "teamedwar", "teameduar", "teameduwar", "teamchucky", "teamedwardmusic", "edwardcruz", "edwardmusic"],
+    ),
+    (
+        "Pouzi",
+        ["pouzi", "pouzii", "pousi", "pou", "pouziiuwu"],
+        ["teampou", "teampouzi", "teampouzii", "teampousi", "teampouziiuwu", "pouzii", "pouzi"],
+    ),
+    (
+        "Bororo",
+        ["bororo", "eltalbororo"],
+        ["teambororo", "teameltalbororo", "veloahibororo"],
+    ),
+    (
+        "Valu Valcarcel",
+        ["valu", "vanessa", "valcarcel", "valucita", "leopardo", "leopardos"],
+        ["teamleopardo", "teamleopardos", "teamvalu", "teamvanessa", "teamvalcarcel", "valuvalcarcel"],
+    ),
+    (
+        "Placi",
+        ["placi", "plasi", "placioficial"],
+        ["teamplaci", "teamplasi", "teamplacioficial", "placioficial"],
+    ),
+    (
+        "Davis Flow",
+        ["davis", "davisflow", "leones"],
+        ["teamdavisflow", "teamdavis", "teamleon", "teamleones", "davisflow", "eldavisflow"],
+    ),
+    (
+        "Kerry Kambell",
+        ["kerry", "kambell"],
+        ["teamkerry", "teamkambell", "kerrykambell"],
+    ),
+    (
+        "Hector Poncelas",
+        ["hector", "poncelas", "hponcelas"],
+        ["teamponcelas", "teamhector", "hectorponcelas", "hponcelas"],
+    ),
+    (
+        "Alondra Carvajal",
+        ["alondra", "londy"],
+        ["teamlondy", "teamalondra", "alondracarvajal"],
+    ),
+    (
+        "Andrea Valdiri",
+        ["valdiri", "valdiris", "valdi", "andrea"],
+        ["teamvaldiri", "teamvaldiris", "teamvaldi", "teamandrea", "andreavaldiri"],
+    ),
+    (
+        "Nesi PR",
+        ["nesi", "nesipr"],
+        ["teamnesi", "teamnesipr", "nesipr"],
+    ),
+    (
+        "Genesis Escorihuela",
+        ["genesis", "gennesis", "gennesise", "escorihuela"],
+        ["teamgennesise", "teamgennesis", "teamgenesis", "teamescorihuela", "genesisescorihuela"],
+    ),
+    (
+        "Serpiente Venenosa",
+        ["serpiente", "venenosa"],
+        ["teamserpiente", "teamvenenosa", "serpientevenenosa"],
+    ),
+    (
+        "Masha",
+        ["masha", "lamasha"],
+        ["teammasha", "teamlamasha", "lamasha"],
+    ),
+    (
+        "Manuel Conet",
+        ["manuel", "conet"],
+        ["teamconet", "teammanuel", "manuelconet"],
+    ),
+    (
+        "Carlos Montesquieu",
+        ["montesquieu", "carlos", "saltamontes"],
+        ["teamsaltamontes", "teamsalt", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
+    ),
 ]
 
 PARTICIPANT_NAMES = [p[0] for p in PARTICIPANTS]
@@ -198,15 +262,16 @@ def classify_participant(message):
     for name, word_kws, tag_kws in PARTICIPANTS:
         earliest = 10**9
         for kw in word_kws:
-            m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw) + r"(?![a-z0-9])", low)
+            m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw) + r"(?![a-z0-9])", spaced)
             if m and m.start() < earliest:
                 earliest = m.start()
         for tk in tag_kws:
             if tk.startswith("team"):
-                m = re.search(re.escape(tk), spaced)
+                rest = tk[4:]
+                m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(rest) + r"(?![a-z0-9])", spaced)
                 if m and m.start() < earliest:
                     earliest = m.start()
-                elif tk in compact:
+                elif len(tk) >= 7 and tk in compact:
                     pos = compact.find(tk)
                     if pos < earliest:
                         earliest = pos

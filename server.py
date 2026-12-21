@@ -106,9 +106,121 @@ PARTICIPANTS = [
         ["montesquieu", "carlos", "saltamontes"],
         ["teamsaltamontes", "teamsalt", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
     ),
+    # --- Participantes eliminados / fuera de la casa (10) ---
+    (
+        "Supremo",
+        ["supremo", "pinguinos", "pinguino", "principedehonduras"],
+        ["teamsupremo", "teampinguinos", "teampinguino", "lospinguinos"],
+    ),
+    (
+        "Elsa Oseguera",
+        ["elsa", "oseguera", "elsaoseguera"],
+        ["teamelsa", "teamoseguera", "teamelsaoseguera", "elsaoseguera"],
+    ),
+    (
+        "Rony Alca",
+        ["rony", "ronny", "alca", "ronyalca", "ronnyalca"],
+        ["teamrony", "teamronny", "teamalca", "teamronyalca", "teamronnyalca"],
+    ),
+    (
+        "Salma Flores",
+        ["salma", "salmaflores"],
+        ["teamsalma", "teamsalmaflores", "salmaflores"],
+    ),
+    (
+        "Monchy Cadena",
+        ["monchy", "monchi", "cadena", "monchycadena"],
+        ["teammonchy", "teammonchi", "teamcadena", "monchycadena"],
+    ),
+    (
+        "Ely La Bella",
+        ["elylabella", "ely", "labella"],
+        ["teamely", "teamelylabella", "elylabella"],
+    ),
+    (
+        "Luis Vergel",
+        ["vergel", "luisvergel", "lucho"],
+        ["teamvergel", "teamlucho", "teamluisvergel", "teamluis"],
+    ),
+    (
+        "Kimberlyn Navarro",
+        ["kimberlyn", "kimberly", "kimberli", "navarro"],
+        ["teamkimberlyn", "teamkimberly", "teamkimberli", "teamnavarro"],
+    ),
+    (
+        "Las Ocurrencias de Victor",
+        ["ocurrenciasdevictor", "baujour", "victorbaujour", "victor"],
+        ["teamvictor", "teamvictorbaujour", "lasocurrenciasdevictor"],
+    ),
+    (
+        "Las Mellas 3030",
+        ["mellas", "lasmellas", "mellas3030", "3030"],
+        ["teammellas", "teamlasmellas", "teammellas3030", "lasmellas3030"],
+    ),
 ]
 
+ELIMINATED_NAMES = {
+    "Supremo",
+    "Elsa Oseguera",
+    "Rony Alca",
+    "Salma Flores",
+    "Monchy Cadena",
+    "Ely La Bella",
+    "Luis Vergel",
+    "Kimberlyn Navarro",
+    "Las Ocurrencias de Victor",
+    "Las Mellas 3030",
+}
+
 PARTICIPANT_NAMES = [p[0] for p in PARTICIPANTS]
+
+ALOFOKE_TARGET_RE = re.compile(
+    r"(?<![a-z0-9])(?:alofoke|alofoque|foke|foqu?e|santiago(?:\s+matias)?|matias|el\s+jefe|la\s+produccion|produccion)(?![a-z0-9])"
+)
+ALOFOKE_INSULT_PATTERNS = [
+    ("ladron", r"\bladron(?:es|a)?\b"),
+    ("estafa/estafador", r"\bestaf(?:a|ador(?:es|a)?|ando|aron)\b"),
+    ("fraude", r"\bfraud(?:e|ulento)\b"),
+    ("trampa/tramposo", r"\btramp(?:a|os[oa]s?)\b"),
+    ("vendido", r"\bvendid[oa]s?\b"),
+    ("corrupto", r"\bcorrupt[oa]s?\b"),
+    ("mentiroso", r"\bmentiros[oa]s?\b"),
+    ("falso", r"\bfals[oa]s?\b"),
+    ("manipulador", r"\bmanipul(?:a|an|ador(?:es)?|acion|ando|aron|ad[oa])\b"),
+    ("robo/roba", r"\b(?:rob(?:a|an|o|ando|aron)|rater[oa]s?|ratas?)\b"),
+    ("basura", r"\bbasur(?:a|ita)\b"),
+    ("porqueria", r"\bporqueria\b"),
+    ("mierda", r"\bmierd(?:a|as|ita)?\b|\bmielda\b"),
+    ("mamaguevo/mmg", r"\b(?:mamaweb[oa]?|mamaguev[oa]?|mmg|mmgvo)\b"),
+    ("singao", r"\bsing(?:ao|a[oa]|ue)\b"),
+    ("hdp/hijodeputa", r"\b(?:hdp|hij[oa]\s*de\s*puta|hijueputa)\b"),
+    ("maldito", r"\bmaldit[oa]s?\b"),
+    ("idiota", r"\bidiot(?:a|as)\b"),
+    ("estupido", r"\bestupid[oa]s?\b"),
+    ("pendejo", r"\bpendej[oa]s?\b"),
+    ("cabron", r"\bcabron(?:es|a)?\b"),
+    ("payaso", r"\bpayas[oa]s?\b"),
+    ("ridiculo", r"\bridicul[oa]s?\b"),
+    ("lambon", r"\blambon(?:es|a)?\b"),
+    ("chota", r"\bchot(?:a|as)\b"),
+    ("sucio", r"\b(?:suci[oa]|juega\s+sucio|jugando\s+sucio)\b"),
+    ("jugo mal", r"\bjug(?:o|a|ando)\s+mal\b"),
+    ("asqueroso/asco", r"\b(?:asqueros[oa]s?|das?\s+asco)\b"),
+    ("farsa/circo/tongo", r"\b(?:farsa|tongo|arreglad[oa]|amañad[oa])\b"),
+    ("abusador/abuso", r"\babus(?:o|ador(?:es)?)\b"),
+    ("sinverguenza", r"\bsin\s*verguenz(?:a|as)\b"),
+    ("traidor", r"\btraidor(?:es|a)?\b"),
+    ("hipocrita", r"\bhipocrit(?:a|as)\b"),
+    ("cobarde/cagon", r"\b(?:cobarde|cagon(?:es)?)\b"),
+    ("pelon/calvo", r"\b(?:pelon|calv[oa]\s+maldit[oa])\b"),
+    ("no sirve", r"\bno\s+sirve(?:s|n)?\b"),
+    ("odio", r"\b(?:te\s+odio|odiamos|odio\s+a)\b"),
+    ("fuck/jodete", r"\b(?:fuck|fok\s*u|jodete)\b"),
+    ("boicot/cancelen", r"\b(?:boicot|cancelen|apagon)\b"),
+    ("verguenza", r"\bverguenz(?:a|as)\b"),
+    ("palomo", r"\bpalom[oa]\b"),
+]
+ALOFOKE_INSULT_RES = [(lbl, re.compile(pat)) for lbl, pat in ALOFOKE_INSULT_PATTERNS]
 
 FX_LOCK = threading.Lock()
 FX_STATE = {
@@ -133,6 +245,10 @@ STATE = {
     "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     "superchats": [],
     "seen_ids": set(),
+    "seen_chat_ids": set(),
+    "alofoke_insults_chat": 0,
+    "alofoke_insults_sc": 0,
+    "alofoke_insults_recent": [],
 }
 
 
@@ -336,6 +452,35 @@ def classify_participant(message):
     return only_name, "mencion_unica"
 
 
+def detect_alofoke_insult(message):
+    if not message:
+        return None
+    low = strip_accents(message.lower())
+    if not ALOFOKE_TARGET_RE.search(low):
+        return None
+    for lbl, rx in ALOFOKE_INSULT_RES:
+        if rx.search(low):
+            return lbl
+    return None
+
+
+def record_insult(source, author, message, term, timestamp=None):
+    ts = timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    if source == "SuperChat":
+        STATE["alofoke_insults_sc"] += 1
+    else:
+        STATE["alofoke_insults_chat"] += 1
+    STATE["alofoke_insults_recent"].append({
+        "timestamp": ts,
+        "source": source,
+        "author": author or "Anónimo",
+        "term": term,
+        "message": message,
+    })
+    if len(STATE["alofoke_insults_recent"]) > 60:
+        STATE["alofoke_insults_recent"] = STATE["alofoke_insults_recent"][-60:]
+
+
 def match_participant(message):
     name, _ = classify_participant(message)
     return name
@@ -363,6 +508,9 @@ def _load_jsonl(path):
                 item["match_reason"] = p_reason
                 STATE["seen_ids"].add(sid)
                 STATE["superchats"].append(item)
+                ins_term = detect_alofoke_insult(item.get("message", ""))
+                if ins_term:
+                    record_insult("SuperChat", item.get("author", ""), item.get("message", ""), ins_term, item.get("timestamp"))
             except json.JSONDecodeError:
                 pass
 
@@ -465,6 +613,26 @@ def tracker_loop():
                 refresh_fx_rates(force=False)
                 for act in actions:
                     item = act.get("addChatItemAction", {}).get("item", {})
+                    # Check normal live chat messages for insults/criticism towards Alofoke
+                    txt_r = item.get("liveChatTextMessageRenderer")
+                    if txt_r:
+                        cid = txt_r.get("id")
+                        if cid:
+                            with STATE_LOCK:
+                                is_new_chat = cid not in STATE["seen_chat_ids"]
+                                if is_new_chat:
+                                    STATE["seen_chat_ids"].add(cid)
+                                    if len(STATE["seen_chat_ids"]) > 15000:
+                                        STATE["seen_chat_ids"].clear()
+                            if is_new_chat:
+                                c_msg = "".join(run.get("text", "") for run in txt_r.get("message", {}).get("runs", []))
+                                ins_term = detect_alofoke_insult(c_msg)
+                                if ins_term:
+                                    c_author = txt_r.get("authorName", {}).get("simpleText", "Anónimo")
+                                    with STATE_LOCK:
+                                        record_insult("Chat", c_author, c_msg, ins_term)
+                        continue
+
                     r = item.get("liveChatPaidMessageRenderer")
                     sc_type = "SuperChat"
                     if not r:
@@ -503,6 +671,9 @@ def tracker_loop():
                     with STATE_LOCK:
                         STATE["seen_ids"].add(sid)
                         STATE["superchats"].append(entry)
+                        ins_term = detect_alofoke_insult(msg)
+                        if ins_term:
+                            record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
                     append_superchat(entry)
 
                 next_cont = None
@@ -611,6 +782,7 @@ def build_stats():
             share = round((info["usd"] / total_usd_all * 100.0), 1) if total_usd_all > 0 else 0.0
             ranked.append({
                 "participant": name,
+                "eliminated": name in ELIMINATED_NAMES,
                 "count": info["count"],
                 "usd": info["usd"],
                 "other": info["other"],
@@ -666,6 +838,12 @@ def build_stats():
             "leaderboard": ranked,
             "unassigned": unassigned_summary,
             "global_top_donors": global_top,
+            "alofoke_insults": {
+                "total": STATE["alofoke_insults_chat"] + STATE["alofoke_insults_sc"],
+                "chat": STATE["alofoke_insults_chat"],
+                "superchat": STATE["alofoke_insults_sc"],
+                "recent": list(reversed(STATE["alofoke_insults_recent"][-40:])),
+            },
             "recent": list(reversed(enriched_recent[-100:])),
         }
 
@@ -822,11 +1000,53 @@ DASHBOARD_HTML = r"""<!doctype html>
   /* Summary Strip */
   .summary-strip {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.2fr);
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 0.9fr);
     border-bottom: 1px solid var(--rule);
     background: var(--surface);
     width: 100%;
   }
+  .sum-cell.sum-click { cursor: pointer; }
+  .sum-cell.sum-click:hover { background: #191213; }
+  .out-badge {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 500;
+    color: var(--muted);
+    border: 1px solid #35353c;
+    padding: 1px 4px;
+    margin-left: 6px;
+    border-radius: 1px;
+    vertical-align: middle;
+    letter-spacing: 0.04em;
+  }
+  .p-item.elim .p-name { color: #b8b8c2; }
+  .p-item.elim .fill { background: #3f3f46; }
+  .status-pills { display: inline-flex; align-items: center; gap: 4px; }
+  .s-pill {
+    background: transparent;
+    border: 1px solid var(--rule);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 3px 7px;
+    border-radius: 1px;
+    cursor: pointer;
+  }
+  .s-pill.on { background: #1a1a1f; border-color: #4b4b55; color: var(--ink); }
+  .insult-view { display: none; flex: 1; flex-direction: column; min-width: 0; }
+  .insult-view.active { display: flex; }
+  .insult-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface);
+  }
+  .insult-stat { padding: 16px 24px; border-right: 1px solid var(--rule); }
+  .insult-stat:last-child { border-right: none; }
+  .insult-item { padding: 13px 24px; border-bottom: 1px solid var(--rule-soft); display: flex; flex-direction: column; gap: 5px; }
+  .insult-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 11px; }
+  .insult-term { border: 1px solid var(--accent); color: #fca5a5; padding: 1px 6px; font-size: 10px; }
+  .insult-src { border: 1px solid #35353c; color: var(--ink-soft); padding: 1px 6px; font-size: 10px; }
   .sum-cell {
     padding: 16px 24px;
     border-right: 1px solid var(--rule);
@@ -1164,17 +1384,20 @@ DASHBOARD_HTML = r"""<!doctype html>
     .summary-strip { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
     .sum-cell { padding: 11px 12px; border-bottom: 1px solid var(--rule); min-width: 0; overflow: hidden; }
     .sum-cell:nth-child(2n) { border-right: none; }
-    .sum-cell:nth-child(3), .sum-cell:nth-child(4) { border-bottom: none; }
+    .sum-cell:nth-child(5) { grid-column: 1 / -1; border-right: none; border-bottom: none; display: flex; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .sum-cell:nth-child(5) .sum-val.sm { margin-top: 0; font-size: 24px; }
     .sum-val { font-size: 28px; }
     .sum-val.sm { font-size: 19px; margin-top: 3px; }
     .sum-label { font-size: 9.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sum-sub { font-size: 9.5px; }
 
-    .control-bar { padding: 0 12px 8px; flex-wrap: wrap; gap: 6px; width: 100%; }
-    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
-    .tab { justify-content: center; padding: 0 4px; font-size: 11px; }
+    .control-bar { padding: 0 10px 8px; flex-wrap: wrap; gap: 6px; width: 100%; }
+    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; }
+    .tab { justify-content: center; padding: 0 2px; font-size: 10.5px; }
     .tab.mobile-only { display: inline-flex; }
     .tab .d-lbl { display: none; }
+    .insult-stat { padding: 12px; }
+    .insult-item { padding: 11px 12px; }
     .search-wrap { width: 100%; }
     .search-input { width: 100%; min-height: 36px; font-size: 12.5px; }
 
@@ -1273,6 +1496,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="sum-val sm" id="topDonorGlobal">—</div>
       <span class="sum-sub" id="topDonorSub">0 mensajes de chat leídos</span>
     </div>
+    <button class="sum-cell sum-click" type="button" onclick="setView('insults')" style="text-align:left;border-top:none;border-bottom:none;border-left:none;background:transparent">
+      <span class="sum-label">Insultos a Alofoke</span>
+      <div class="sum-val sm" id="insultTotal">0</div>
+      <span class="sum-sub" id="insultSub">0 chat · 0 SC</span>
+    </button>
   </section>
 
   <nav class="control-bar" aria-label="Vistas">
@@ -1280,6 +1508,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button class="tab active" type="button" data-view="ranking">Ranking</button>
       <button class="tab" type="button" data-view="donors"><span class="d-lbl">Top&nbsp;</span>Donadores</button>
       <button class="tab mobile-only" type="button" data-view="feed">En Vivo</button>
+      <button class="tab" type="button" data-view="insults">Alofoke</button>
     </div>
     <div class="search-wrap">
       <input class="search-input" id="filterInput" type="search" placeholder="Filtrar participante, @donador o texto..." aria-label="Filtrar datos" />
@@ -1291,7 +1520,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     <section class="col-left">
       <div class="sec-head">
         <strong>TABLA DE POSICIONES · SUPER CHATS</strong>
-        <span id="scaleInfo">Toca un participante para ver sus top donadores</span>
+        <div class="status-pills" id="statusPills">
+          <button class="s-pill on" type="button" data-status="all">Todos 26</button>
+          <button class="s-pill" type="button" data-status="active">Activos 16</button>
+          <button class="s-pill" type="button" data-status="out">OUT 10</button>
+        </div>
       </div>
       <div class="lb-head">
         <span>POS</span>
@@ -1332,8 +1565,32 @@ DASHBOARD_HTML = r"""<!doctype html>
     </aside>
   </section>
 
+  <!-- Dedicated Alofoke Insults / Criticism View -->
+  <section class="insult-view" id="insultsView">
+    <div class="insult-stats">
+      <div class="insult-stat">
+        <div class="sum-label">Total detectados</div>
+        <div class="sum-val sm" id="insStatAll">0</div>
+      </div>
+      <div class="insult-stat">
+        <div class="sum-label">Chat en vivo</div>
+        <div class="sum-val sm" id="insStatChat">0</div>
+      </div>
+      <div class="insult-stat">
+        <div class="sum-label">Super Chats</div>
+        <div class="sum-val sm" id="insStatSc">0</div>
+      </div>
+    </div>
+    <div class="sec-head">
+      <strong>REGISTRO DE INSULTOS / CRÍTICAS A ALOFOKE</strong>
+      <span>Detecta ataques a Alofoke, Foke, Santiago Matías o producción</span>
+    </div>
+    <div id="insultsList"></div>
+  </section>
+
 <script>
 let currentView = "ranking";
+let statusFilter = "all";
 let expanded = new Set();
 let lastData = null;
 
@@ -1354,19 +1611,27 @@ function setView(v) {
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === v));
   const mg = document.getElementById("mainGrid");
   const dv = document.getElementById("donorsView");
+  const iv = document.getElementById("insultsView");
+  mg.classList.add("hidden");
+  dv.classList.add("hidden"); dv.classList.remove("active");
+  iv.classList.remove("active");
   if (v === "donors") {
-    mg.classList.add("hidden");
     dv.classList.remove("hidden");
     dv.classList.add("active");
+  } else if (v === "insults") {
+    iv.classList.add("active");
   } else {
-    dv.classList.add("hidden");
-    dv.classList.remove("active");
     mg.classList.remove("hidden");
     mg.setAttribute("data-mobile-tab", v === "feed" ? "feed" : "ranking");
   }
 }
 
 document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+document.querySelectorAll(".s-pill").forEach(b => b.addEventListener("click", () => {
+  statusFilter = b.dataset.status;
+  document.querySelectorAll(".s-pill").forEach(x => x.classList.toggle("on", x.dataset.status === statusFilter));
+  if (lastData) render(lastData);
+}));
 document.getElementById("filterInput").addEventListener("input", () => { if (lastData) render(lastData); });
 
 function toggleRow(name) {
@@ -1417,11 +1682,39 @@ function render(d) {
     ? `${money(gTop.usd)} · ${gTop.count} SC · ${gTop.primary_participant}`
     : `${d.total_chat_actions.toLocaleString("en-US")} msgs leídos`;
 
+  const ins = d.alofoke_insults || { total: 0, chat: 0, superchat: 0, recent: [] };
+  document.getElementById("insultTotal").textContent = Number(ins.total || 0).toLocaleString("en-US");
+  document.getElementById("insultSub").textContent = `${ins.chat || 0} chat · ${ins.superchat || 0} SC`;
+  document.getElementById("insStatAll").textContent = Number(ins.total || 0).toLocaleString("en-US");
+  document.getElementById("insStatChat").textContent = Number(ins.chat || 0).toLocaleString("en-US");
+  document.getElementById("insStatSc").textContent = Number(ins.superchat || 0).toLocaleString("en-US");
+
+  const insList = (ins.recent || []).filter(it => {
+    if (!q) return true;
+    return (it.author || "").toLowerCase().includes(q)
+      || (it.term || "").toLowerCase().includes(q)
+      || (it.message || "").toLowerCase().includes(q);
+  });
+  document.getElementById("insultsList").innerHTML = insList.length
+    ? insList.map(it => `
+        <div class="insult-item">
+          <div class="insult-top">
+            <span style="display:inline-flex;align-items:center;gap:6px">
+              <span class="insult-src">${esc(it.source)}</span>
+              <span class="insult-term">${esc(it.term)}</span>
+              <span style="color:var(--ink)">${esc(it.author)}</span>
+            </span>
+            <span class="feed-time">${fmtTime(it.timestamp)}</span>
+          </div>
+          <p class="feed-msg">${esc(it.message)}</p>
+        </div>`).join("")
+    : `<div class="empty">Aún no se han detectado insultos o críticas dirigidas a Alofoke / producción.</div>`;
+
   const maxUsd = Math.max(lead ? lead.usd : 0, 1);
-  const scaleInfo = document.getElementById("scaleInfo");
-  scaleInfo.textContent = lead ? `Escala 0 — ${money(maxUsd)} · Toca una fila para sus donadores` : "Toca una fila para ver sus donadores";
 
   const filteredLb = lb.filter(x => {
+    if (statusFilter === "active" && x.eliminated) return false;
+    if (statusFilter === "out" && !x.eliminated) return false;
     if (!q) return true;
     if (x.participant.toLowerCase().includes(q)) return true;
     return (x.top_donors || []).some(dn => dn.author.toLowerCase().includes(q));
@@ -1438,6 +1731,7 @@ function render(d) {
     const td = x.top_donor;
     const tdText = td ? `Top: <b>${esc(td.author)}</b> · ${money(td.usd)}` : "Sin donaciones";
     const dMax = td ? Math.max(td.usd, 1) : 1;
+    const outTag = x.eliminated ? `<span class="out-badge">OUT</span>` : "";
 
     const drawerBody = (x.top_donors && x.top_donors.length)
       ? x.top_donors.map((dn, idx) => `
@@ -1451,11 +1745,11 @@ function render(d) {
       : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Aún no hay Super Chats registrados para ${esc(x.participant)}.</div>`;
 
     return `
-      <div class="p-item ${isLeader ? "leader" : (isTop3 ? "top3" : "")} ${isOpen ? "open" : ""}">
+      <div class="p-item ${isLeader ? "leader" : (isTop3 ? "top3" : "")} ${x.eliminated ? "elim" : ""} ${isOpen ? "open" : ""}">
         <button class="p-row" type="button" onclick="toggleRow('${esc(x.participant)}')" aria-expanded="${isOpen}">
           <span class="pos">${String(realIdx+1).padStart(2,"0")}</span>
           <span class="name-col">
-            <span class="p-name">${esc(x.participant)}<span class="chev">${isOpen ? "▾" : "▸"}</span></span>
+            <span class="p-name">${esc(x.participant)}${outTag}<span class="chev">${isOpen ? "▾" : "▸"}</span></span>
             <span class="p-topdonor">${tdText}</span>
           </span>
           <div class="track"><div class="fill" style="width:${barW}%"></div></div>

@@ -8,13 +8,16 @@ import http.server
 import io
 import json
 import os
+import queue
 import re
 import socketserver
+import struct
 import threading
 import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 CHANNEL_LIVE_URL = os.environ.get("YT_LIVE_URL", "https://www.youtube.com/@Alofokeradioshow/live")
 CHANNEL_ID = os.environ.get("YT_CHANNEL_ID", "UCvDvBAOuJIHKWK59duvM0JQ")
@@ -1171,6 +1174,149 @@ def append_superchat(item):
     supabase_save_async(item)
 
 
+class SSEBroker:
+    """Thread-safe Server-Sent Events pub/sub broker (never blocks producers)."""
+    def __init__(self, max_clients=120):
+        self._lock = threading.Lock()
+        self._clients = []
+        self._max_clients = max_clients
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=64)
+        with self._lock:
+            if len(self._clients) >= self._max_clients:
+                try:
+                    self._clients.pop(0)
+                except IndexError:
+                    pass
+            self._clients.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            try:
+                self._clients.remove(q)
+            except ValueError:
+                pass
+
+    def publish(self, event_name, payload):
+        msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        with self._lock:
+            clients = list(self._clients)
+        for q in clients:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except Exception:
+                    pass
+
+    def count(self):
+        with self._lock:
+            return len(self._clients)
+
+
+BROKER = SSEBroker()
+
+
+def _make_png_icon(size):
+    """Pure-stdlib RGBA PNG app icon (#080809 bg, #e10600 broadcast frame + pulsing live square)."""
+    w = h = size
+    border = max(2, size // 28)
+    bar_h = max(6, size // 8)
+    cx, cy = w // 2, h // 2 + bar_h // 4
+    r_outer = int(size * 0.25)
+    r_inner = int(size * 0.14)
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)  # filter type 0
+        for x in range(w):
+            # Default dark studio background
+            r, g, b, a = 10, 10, 12, 255
+            # Outer thin frame
+            if x < border or x >= w - border or y < border or y >= h - border:
+                r, g, b = 38, 38, 44
+            # Signature crimson broadcast top bar
+            if y < bar_h:
+                r, g, b = 225, 6, 0
+            # Center stylized F1/live beacon (crimson ring + white core)
+            dx, dy = x - cx, y - cy
+            d2 = dx * dx + dy * dy
+            if d2 <= r_outer * r_outer:
+                r, g, b = 225, 6, 0
+            if d2 <= r_inner * r_inner:
+                r, g, b = 243, 243, 241
+            # Horizontal scan-bars (representing leaderboard timing tower)
+            bw = int(size * 0.56)
+            bx0 = (w - bw) // 2
+            if bx0 <= x < bx0 + bw and int(size * 0.80) <= y < int(size * 0.84):
+                r, g, b = 243, 243, 241
+            elif bx0 <= x < bx0 + int(bw * 0.68) and int(size * 0.87) <= y < int(size * 0.90):
+                r, g, b = 138, 138, 147
+            raw.extend((r, g, b, a))
+
+    def chunk(ctype, data):
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+_ICON_CACHE = {}
+
+
+def get_icon_png(size):
+    if size not in _ICON_CACHE:
+        _ICON_CACHE[size] = _make_png_icon(size)
+    return _ICON_CACHE[size]
+
+
+ICON_SVG = r"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" fill="#0a0a0c"/><rect width="192" height="24" fill="#e10600"/><circle cx="96" cy="100" r="46" fill="#e10600"/><circle cx="96" cy="100" r="24" fill="#f3f3f1"/><rect x="42" y="156" width="108" height="8" fill="#f3f3f1"/><rect x="42" y="169" width="74" height="6" fill="#8a8a93"/></svg>"""
+
+MANIFEST_JSON = json.dumps({
+    "name": "La Casa de Alofoke 3 · Tracker 24/7",
+    "short_name": "Alofoke 3",
+    "description": "Auditoría en tiempo real de Super Chats, Reel en vivo y suscriptores de La Casa de Alofoke 3.",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "portrait-primary",
+    "background_color": "#080809",
+    "theme_color": "#080809",
+    "lang": "es",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
+    ],
+    "shortcuts": [
+        {"name": "Reel en Vivo", "short_name": "Reel", "url": "/reel"},
+        {"name": "Ranking", "short_name": "Ranking", "url": "/"},
+        {"name": "Overlay OBS", "short_name": "OBS", "url": "/overlay"},
+    ],
+}, ensure_ascii=False, indent=2)
+
+SW_JS = r"""const CACHE = "alofoke3-shell-v1";
+const ASSETS = ["/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png"];
+self.addEventListener("install", e => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+});
+self.addEventListener("activate", e => {
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener("fetch", e => {
+  const u = new URL(e.request.url);
+  if (ASSETS.includes(u.pathname)) {
+    e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));
+  }
+});
+"""
+
+
 def apply_manual_override(sc_id, participant, note=""):
     valid = set(PARTICIPANT_NAMES) | {"Sin asignar"}
     if participant not in valid:
@@ -1196,6 +1342,7 @@ def apply_manual_override(sc_id, participant, note=""):
         method="PATCH",
         query=f"?id=eq.{urllib.parse.quote(sc_id, safe='')}",
     )
+    BROKER.publish("override", {"id": sc_id, "participant": participant})
     return found
 
 
@@ -1503,6 +1650,8 @@ def fetch_channel_subscribers():
 
     if persist_row:
         _supabase_post_async("channel_metrics", persist_row, prefer="return=minimal")
+    if result:
+        BROKER.publish("subs", _compute_subs_snapshot())
     flush_gift_rollups()
 
 
@@ -1739,6 +1888,7 @@ def _record_paid_item(r, sc_type, vid, from_ticker=False, source_override=None):
         if ins_term:
             record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
     append_superchat(entry)
+    BROKER.publish("superchat", {**entry, "usd_equiv": usd_eq})
     if not from_ticker and source_override != "replay":
         check_live_alerts_and_spikes(entry, usd_eq)
     return True
@@ -2461,6 +2611,12 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <meta name="theme-color" content="#080809" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Alofoke 3" />
+<link rel="manifest" href="/manifest.json" />
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<link rel="apple-touch-icon" href="/icon-192.png" />
 <title>La Casa de Alofoke 3 · Plataforma 24/7</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -2507,8 +2663,16 @@ DASHBOARD_HTML = r"""<!doctype html>
   .brand h1 { font-family: var(--font-display); font-weight: 800; font-size: 24px; letter-spacing: 0.02em; line-height: 1; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .brand .vid { font-family: var(--font-mono); font-size: 11px; color: var(--muted); padding-left: 12px; border-left: 1px solid var(--rule); white-space: nowrap; }
   .topbar-right { display: flex; align-items: center; gap: 10px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-  .btn-top { border: 1px solid var(--rule); background: var(--surface); color: var(--ink-soft); text-decoration: none; padding: 5px 10px; font-family: var(--font-mono); font-size: 11px; border-radius: 2px; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; }
+  .btn-top { border: 1px solid var(--rule); background: var(--surface); color: var(--ink-soft); text-decoration: none; padding: 5px 10px; font-family: var(--font-mono); font-size: 11px; border-radius: 2px; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; cursor: pointer; }
   .btn-top:hover { border-color: var(--ink-soft); color: #fff; }
+  .btn-top.reel { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .sse-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #52525b; margin-right: 5px; vertical-align: middle; }
+  .sse-dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .share-modal { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,0.82); display: none; align-items: center; justify-content: center; padding: 16px; }
+  .share-modal.open { display: flex; }
+  .share-box { background: var(--surface); border: 1px solid var(--rule); border-top: 3px solid var(--accent); max-width: 460px; width: 100%; padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: 94vh; overflow-y: auto; }
+  .share-box canvas { width: 100%; height: auto; max-height: 56vh; object-fit: contain; border: 1px solid var(--rule); background: #080809; }
+  .share-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
 
   .summary-strip {
     display: grid;
@@ -2735,7 +2899,9 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span class="vid" id="vidInfo">Dxi1CRQMQZo · 24/7</span>
     </div>
     <div class="topbar-right">
-      <span class="poll-txt" id="pollTime">Conectando...</span>
+      <span class="poll-txt"><span class="sse-dot" id="sseDot"></span><span id="pollTime">Conectando...</span></span>
+      <a class="btn-top reel" href="/reel">Reel</a>
+      <button class="btn-top" type="button" onclick="openShareCard()">Tarjeta</button>
       <a class="btn-top" href="/overlay" target="_blank" title="Overlay OBS / pantalla completa">OBS</a>
       <a class="btn-top" href="/api/export.csv">CSV</a>
     </div>
@@ -2924,6 +3090,25 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="sec-head"><strong>REGISTRO DE INSULTOS / CRÍTICAS A ALOFOKE</strong><span>Ataques a Alofoke, Foke, Santiago Matías o producción</span></div>
     <div id="insultsList"></div>
   </section>
+
+  <!-- PNG Share Card Modal (100% browser Canvas, zero server deps) -->
+  <div class="share-modal" id="shareModal" onclick="if(event.target===this)closeShareCard()">
+    <div class="share-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--font-mono);font-size:11px">
+        <strong>GENERAR TARJETA PNG</strong>
+        <button class="btn-top" type="button" onclick="closeShareCard()">Cerrar</button>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="w-pill on" id="fmtStory" type="button" onclick="setCardFmt('story')">Story / Reel 9:16</button>
+        <button class="w-pill" id="fmtSquare" type="button" onclick="setCardFmt('square')">Post X / IG 1:1</button>
+      </div>
+      <canvas id="shareCanvas" width="1080" height="1920"></canvas>
+      <div class="share-actions">
+        <button class="btn-top reel" type="button" onclick="downloadOrShareCard()">Compartir / Descargar PNG</button>
+        <span style="font-family:var(--font-mono);font-size:10px;color:var(--muted);align-self:center" id="shareHint">Listo para IG, X o WhatsApp</span>
+      </div>
+    </div>
+  </div>
 
 <script>
 let currentView = "ranking";
@@ -3349,6 +3534,189 @@ function render(d) {
     : "";
 }
 
+let sseDebounce = null;
+let cardFmt = "story";
+
+function openShareCard() {
+  document.getElementById("shareModal").classList.add("open");
+  drawShareCard();
+}
+function closeShareCard() {
+  document.getElementById("shareModal").classList.remove("open");
+}
+function setCardFmt(f) {
+  cardFmt = f;
+  document.getElementById("fmtStory").classList.toggle("on", f === "story");
+  document.getElementById("fmtSquare").classList.toggle("on", f === "square");
+  drawShareCard();
+}
+function drawShareCard() {
+  if (!lastData) return;
+  const d = lastData;
+  const cv = document.getElementById("shareCanvas");
+  const isStory = cardFmt === "story";
+  const W = 1080, H = isStory ? 1920 : 1080;
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+
+  // Studio background
+  ctx.fillStyle = "#080809";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#e10600";
+  ctx.fillRect(0, 0, W, 16);
+
+  // Subtle glow at top
+  const grd = ctx.createRadialGradient(W / 2, 180, 40, W / 2, 180, 720);
+  grd.addColorStop(0, "rgba(225,6,0,0.20)");
+  grd.addColorStop(1, "rgba(8,8,9,0)");
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 16, W, 800);
+
+  const pad = 72;
+  let y = isStory ? 130 : 88;
+  // Badge
+  ctx.fillStyle = "#e10600";
+  ctx.fillRect(pad, y, 160, 44);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "800 24px 'Barlow Condensed', system-ui, sans-serif";
+  ctx.fillText(d.is_live ? "EN VIVO 24/7" : "RESUMEN", pad + 18, y + 30);
+
+  const subs = d.subscribers || {};
+  const rdNow = new Date().toLocaleString("es-DO", { timeZone: "America/Santo_Domingo", hour: "2-digit", minute: "2-digit", day: "2-digit", month: "short" });
+  ctx.fillStyle = "#a1a1aa";
+  ctx.font = "500 24px 'IBM Plex Mono', monospace";
+  const metaTxt = `${subs.marathon_day ? "DÍA " + subs.marathon_day + " · " : ""}${rdNow} RD`;
+  ctx.textAlign = "right";
+  ctx.fillText(metaTxt.toUpperCase(), W - pad, y + 31);
+  ctx.textAlign = "left";
+
+  y += isStory ? 120 : 94;
+  ctx.fillStyle = "#f3f3f1";
+  ctx.font = `800 ${isStory ? 84 : 62}px 'Barlow Condensed', system-ui, sans-serif`;
+  ctx.fillText("LA CASA DE ALOFOKE 3", pad, y);
+  y += isStory ? 52 : 40;
+  ctx.fillStyle = "#a1a1aa";
+  ctx.font = `500 ${isStory ? 28 : 22}px 'IBM Plex Mono', monospace`;
+  const wLbl = winLabels[d.window || currentWindow] || "Todo";
+  ctx.fillText(`TOP 5 SUPER CHATS · ${wLbl.toUpperCase()}`, pad, y);
+
+  // KPI cards
+  y += isStory ? 70 : 48;
+  const kH = isStory ? 190 : 140;
+  const kW = (W - pad * 2 - 28) / 2;
+  ctx.fillStyle = "#131317";
+  ctx.fillRect(pad, y, kW, kH);
+  ctx.fillRect(pad + kW + 28, y, kW, kH);
+  ctx.strokeStyle = "#2a2a32"; ctx.lineWidth = 2;
+  ctx.strokeRect(pad, y, kW, kH);
+  ctx.strokeRect(pad + kW + 28, y, kW, kH);
+
+  ctx.fillStyle = "#8a8a93";
+  ctx.font = "500 21px 'IBM Plex Mono', monospace";
+  ctx.fillText("TOTAL USD", pad + 26, y + 42);
+  ctx.fillText("SUSCRIPTORES (VIVO)", pad + kW + 54, y + 42);
+
+  ctx.fillStyle = "#f3f3f1";
+  ctx.font = `800 ${isStory ? 66 : 52}px 'Barlow Condensed', system-ui, sans-serif`;
+  ctx.fillText(money(d.total_usd_equiv), pad + 26, y + (isStory ? 120 : 98));
+  ctx.fillText(subs.count ? Number(subs.count).toLocaleString("en-US") : "—", pad + kW + 54, y + (isStory ? 120 : 98));
+
+  ctx.font = "500 20px 'IBM Plex Mono', monospace";
+  ctx.fillStyle = "#a1a1aa";
+  ctx.fillText(`${d.total_superchats} SC · ${money((d.velocity||{}).usd_per_hour)}/h`, pad + 26, y + (isStory ? 162 : 126));
+  const dl = subs.delta_1h != null ? Number(subs.delta_1h) : Number(subs.delta || 0);
+  ctx.fillStyle = dl > 0 ? "#4ade80" : (dl < 0 ? "#f87171" : "#a1a1aa");
+  const dlStr = dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0");
+  ctx.fillText(`${dlStr} (${subs.delta_1h != null ? "1h" : "sesión"})`, pad + kW + 54, y + (isStory ? 162 : 126));
+
+  // Top 5 Leaderboard
+  y += kH + (isStory ? 90 : 54);
+  const top5 = (d.leaderboard || []).slice(0, 5);
+  const maxU = Math.max(top5[0] ? top5[0].usd : 0, 1);
+  const rowH = isStory ? 165 : 96;
+  top5.forEach((p, i) => {
+    const ry = y + i * rowH;
+    ctx.fillStyle = i === 0 ? "#1b1011" : "#111114";
+    ctx.fillRect(pad, ry, W - pad * 2, rowH - 18);
+    if (i === 0) {
+      ctx.fillStyle = "#e10600";
+      ctx.fillRect(pad, ry, 10, rowH - 18);
+    }
+    ctx.fillStyle = i === 0 ? "#e10600" : "#8a8a93";
+    ctx.font = `800 ${isStory ? 54 : 38}px 'Barlow Condensed', system-ui, sans-serif`;
+    ctx.fillText(String(i + 1).padStart(2, "0"), pad + 28, ry + (isStory ? 68 : 48));
+
+    ctx.fillStyle = "#f3f3f1";
+    ctx.font = `700 ${isStory ? 44 : 32}px 'Inter', system-ui, sans-serif`;
+    ctx.fillText(p.participant, pad + 104, ry + (isStory ? 64 : 46));
+
+    ctx.textAlign = "right";
+    ctx.font = `700 ${isStory ? 42 : 30}px 'IBM Plex Mono', monospace`;
+    ctx.fillText(money(p.usd), W - pad - 28, ry + (isStory ? 64 : 46));
+    ctx.fillStyle = "#8a8a93";
+    ctx.font = `500 ${isStory ? 22 : 17}px 'IBM Plex Mono', monospace`;
+    ctx.fillText(`${p.count} SC · ${Number(p.share_pct||0).toFixed(1)}%`, W - pad - 28, ry + (isStory ? 96 : 68));
+    ctx.textAlign = "left";
+
+    // Bar
+    const bx = pad + 104, bw = W - pad * 2 - 132, by = ry + (isStory ? 114 : 62), bh = isStory ? 14 : 9;
+    ctx.fillStyle = "#23232a";
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = i === 0 ? "#e10600" : (i < 3 ? "#d4d4d8" : "#52525b");
+    const fw = p.usd > 0 ? Math.max(8, (p.usd / maxU) * bw) : 0;
+    ctx.fillRect(bx, by, fw, bh);
+  });
+
+  // Footer
+  const fy = H - (isStory ? 110 : 58);
+  ctx.fillStyle = "#252529";
+  ctx.fillRect(pad, fy - 34, W - pad * 2, 2);
+  ctx.fillStyle = "#8a8a93";
+  ctx.font = "500 22px 'IBM Plex Mono', monospace";
+  ctx.fillText("ALOFOKE 3 · AUDITORÍA EN VIVO", pad, fy + 4);
+  ctx.textAlign = "right";
+  ctx.fillText(`LIKES ${subs.likes ? Number(subs.likes).toLocaleString("en-US") : "—"}`, W - pad, fy + 4);
+  ctx.textAlign = "left";
+}
+
+function downloadOrShareCard() {
+  const cv = document.getElementById("shareCanvas");
+  const hint = document.getElementById("shareHint");
+  cv.toBlob(async blob => {
+    if (!blob) return;
+    const fname = `alofoke3-${cardFmt}-${new Date().toISOString().slice(0,10)}.png`;
+    const file = new File([blob], fname, { type: "image/png" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: "La Casa de Alofoke 3 · Super Chats" });
+        hint.textContent = "Compartido";
+        return;
+      } catch (_) {}
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    hint.textContent = "PNG descargado";
+  }, "image/png");
+}
+
+function updateSubsUI(subs) {
+  if (!subs) return;
+  const subsEl = document.getElementById("subsVal");
+  const subsSub = document.getElementById("subsSub");
+  if (subs.count) {
+    subsEl.textContent = Number(subs.count).toLocaleString("en-US");
+    const dl = subs.delta_1h != null ? Number(subs.delta_1h) : Number(subs.delta || 0);
+    const dlLbl = subs.delta_1h != null ? "1h" : "sesión";
+    const dlTxt = dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0");
+    const dlColor = dl > 0 ? "var(--ok)" : (dl < 0 ? "var(--bad)" : "var(--muted)");
+    const apiTxt = subs.api_count ? `API ${(subs.api_count / 1e6).toFixed(2)}M` : "";
+    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> (${dlLbl}) · ${esc(apiTxt)} ${subs.is_estimate?"est.":"ofic."}`;
+  }
+}
+
 async function refresh() {
   try {
     const r = await fetch(`/api/stats?window=${encodeURIComponent(currentWindow)}`, { cache: "no-store" });
@@ -3361,8 +3729,36 @@ async function refresh() {
   }
 }
 
+function connectSSE() {
+  if (!("EventSource" in window)) return;
+  const dot = document.getElementById("sseDot");
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { if (dot) dot.classList.add("on"); };
+  es.onerror = () => { if (dot) dot.classList.remove("on"); };
+  es.addEventListener("subs", e => {
+    try {
+      const s = JSON.parse(e.data);
+      updateSubsUI(s);
+      if (lastData) { lastData.subscribers = s; }
+    } catch (_) {}
+  });
+  es.addEventListener("superchat", () => {
+    clearTimeout(sseDebounce);
+    sseDebounce = setTimeout(refresh, 250);
+  });
+  es.addEventListener("override", () => {
+    clearTimeout(sseDebounce);
+    sseDebounce = setTimeout(refresh, 150);
+  });
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
 refresh();
-setInterval(refresh, 5000);
+connectSSE();
+setInterval(refresh, 20000);
 </script>
 </body>
 </html>
@@ -3373,6 +3769,8 @@ OVERLAY_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="theme-color" content="#080809" />
+<link rel="manifest" href="/manifest.json" />
 <title>Alofoke 3 · Overlay OBS</title>
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet" />
 <style>
@@ -3410,6 +3808,7 @@ OVERLAY_HTML = r"""<!doctype html>
 if (new URLSearchParams(location.search).get("bg") === "dark") document.body.classList.add("dark");
 const esc = s => String(s==null?"":s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money = v => "$" + Number(v||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+let ovDeb = null;
 async function tick() {
   try {
     const d = await (await fetch("/api/stats?window=24h", { cache: "no-store" })).json();
@@ -3428,8 +3827,518 @@ async function tick() {
       </div>`).join("");
   } catch (_) {}
 }
+if ("EventSource" in window) {
+  const es = new EventSource("/api/stream");
+  es.addEventListener("subs", e => {
+    try { const s = JSON.parse(e.data); if (s.count) document.getElementById("ovSubs").textContent = Number(s.count).toLocaleString("en-US"); } catch (_) {}
+  });
+  es.addEventListener("superchat", () => { clearTimeout(ovDeb); ovDeb = setTimeout(tick, 250); });
+  es.addEventListener("override", () => { clearTimeout(ovDeb); ovDeb = setTimeout(tick, 150); });
+}
 tick();
-setInterval(tick, 5000);
+setInterval(tick, 20000);
+</script>
+</body>
+</html>
+"""
+
+REEL_HTML = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#060607" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="manifest" href="/manifest.json" />
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<link rel="apple-touch-icon" href="/icon-192.png" />
+<title>Reel en Vivo · Super Chats Alofoke 3</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #060607;
+    --ink: #f3f3f1;
+    --muted: #9898a2;
+    --tier: #e10600;
+    --tier-bg: rgba(225,6,0,0.16);
+    --font-display: 'Barlow Condensed', system-ui, sans-serif;
+    --font-body: 'Inter', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: var(--bg); color: var(--ink); font-family: var(--font-body); overflow: hidden; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    height: 100dvh; position: relative;
+    background: radial-gradient(circle at 50% 22%, var(--tier-bg), rgba(6,6,7,0) 58%), #060607;
+    transition: background 0.45s ease;
+  }
+  .prog { position: fixed; top: 0; left: 0; right: 0; height: 3px; background: rgba(255,255,255,0.08); z-index: 20; }
+  .prog-fill { height: 100%; width: 0%; background: var(--tier); transition: width 0.1s linear; }
+
+  .hud-top {
+    width: 100%; max-width: 520px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: calc(12px + env(safe-area-inset-top)) 14px 8px; z-index: 15;
+  }
+  .hud-left, .hud-right { display: flex; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+    background: rgba(18,18,22,0.88); border: 1px solid #2b2b33; border-radius: 999px;
+    font-family: var(--font-mono); font-size: 10.5px; color: var(--ink); text-decoration: none; cursor: pointer;
+  }
+  .pill.live { background: #e10600; border-color: #e10600; font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #52525b; }
+  .dot.on { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+  .queue-badge { display: none; background: #fbbf24; color: #09090b; font-family: var(--font-mono); font-size: 10px; font-weight: 700; padding: 4px 8px; border-radius: 999px; cursor: pointer; }
+  .queue-badge.show { display: inline-flex; }
+
+  .stage {
+    flex: 1; width: 100%; max-width: 480px; display: flex; align-items: center; justify-content: center;
+    padding: 8px 14px; min-height: 0; position: relative;
+  }
+  .reel-card {
+    width: 100%; max-height: 100%;
+    background: linear-gradient(180deg, rgba(20,20,24,0.96), rgba(11,11,13,0.98));
+    border: 1px solid #2b2b33; border-top: 5px solid var(--tier);
+    box-shadow: 0 24px 70px rgba(0,0,0,0.65), 0 0 40px var(--tier-bg);
+    padding: 22px 20px 18px; display: flex; flex-direction: column; gap: 14px;
+    overflow-y: auto; border-radius: 4px;
+    animation: slideUp 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(28px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tier-tag { font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: 0.08em; color: var(--tier); text-transform: uppercase; }
+  .new-tag { background: #e10600; color: #fff; font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; padding: 2px 7px; border-radius: 2px; animation: pulse 1s infinite alternate; }
+  @keyframes pulse { from { opacity: 0.65; } to { opacity: 1; } }
+
+  .amt-block { display: flex; flex-direction: column; gap: 2px; }
+  .amt-big { font-family: var(--font-display); font-weight: 800; font-size: clamp(54px, 13vw, 76px); line-height: 0.92; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: #fff; }
+  .amt-fx { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+
+  .who-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid #23232a; border-bottom: 1px solid #23232a; padding: 10px 0; }
+  .donor { font-family: var(--font-mono); font-size: 13px; font-weight: 600; color: #e4e4e7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .when { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+
+  .target-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .target-badge {
+    background: var(--tier); color: #fff; font-family: var(--font-display); font-weight: 800;
+    font-size: 22px; letter-spacing: 0.04em; text-transform: uppercase; padding: 4px 12px; line-height: 1.05; border-radius: 2px;
+  }
+  .reason-chip { font-family: var(--font-mono); font-size: 10px; color: var(--muted); border: 1px solid #32323c; padding: 3px 7px; border-radius: 2px; }
+
+  .msg-body {
+    font-size: clamp(19px, 4.8vw, 25px); line-height: 1.38; font-weight: 500;
+    color: #f4f4f5; word-break: break-word; min-height: 64px;
+    padding: 4px 0;
+  }
+  .msg-body.empty { color: var(--muted); font-family: var(--font-mono); font-size: 14px; font-style: italic; }
+
+  .card-actions { display: grid; grid-template-columns: 1fr 1.3fr 1fr; gap: 8px; margin-top: 4px; }
+  .act-btn {
+    background: #17171c; border: 1px solid #2e2e38; color: var(--ink);
+    font-family: var(--font-mono); font-size: 11px; padding: 10px 8px; border-radius: 3px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  }
+  .act-btn:hover { border-color: #6b6b78; }
+  .act-btn.primary { background: var(--tier); border-color: var(--tier); color: #fff; font-weight: 600; }
+
+  .hud-bot {
+    width: 100%; max-width: 520px;
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;
+    border-top: 1px solid #1f1f25; background: rgba(8,8,10,0.92); z-index: 15;
+  }
+  .tick-box { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .tick-k { font-family: var(--font-mono); font-size: 9px; color: var(--muted); letter-spacing: 0.04em; }
+  .tick-v { font-family: var(--font-display); font-weight: 800; font-size: 22px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tick-d { font-family: var(--font-mono); font-size: 9.5px; color: var(--muted); }
+  .hint-idx { text-align: center; font-family: var(--font-mono); font-size: 10px; color: #67676f; padding-bottom: 2px; }
+  @media (prefers-reduced-motion: reduce) { .reel-card, .new-tag { animation: none; } }
+</style>
+</head>
+<body>
+  <div class="prog"><div class="prog-fill" id="progFill"></div></div>
+
+  <header class="hud-top">
+    <div class="hud-left">
+      <a class="pill" href="/">← Panel</a>
+      <span class="pill"><span class="dot" id="sseDot"></span><span id="liveTxt">VIVO</span></span>
+    </div>
+    <div class="hud-right">
+      <span class="queue-badge" id="qBadge" onclick="jumpToNewest()">0 nuevos</span>
+      <button class="pill" id="muteBtn" type="button" onclick="toggleSound()">🔇</button>
+      <button class="pill" id="pauseBtn" type="button" onclick="togglePause()">⏸</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <article class="reel-card" id="reelCard">
+      <div class="card-top">
+        <span class="tier-tag" id="rTier">CONECTANDO...</span>
+        <span class="new-tag" id="rNew" style="display:none">NUEVO EN VIVO</span>
+      </div>
+      <div class="amt-block">
+        <div class="amt-big" id="rAmt">$0.00</div>
+        <div class="amt-fx" id="rFx">Esperando Super Chats...</div>
+      </div>
+      <div class="who-row">
+        <span class="donor" id="rAuthor">@—</span>
+        <span class="when" id="rTime">—</span>
+      </div>
+      <div class="target-wrap">
+        <span class="target-badge" id="rTarget">ALOFOKE 3</span>
+        <span class="reason-chip" id="rReason" style="display:none"></span>
+      </div>
+      <p class="msg-body empty" id="rMsg">Los Super Chats aparecerán aquí al instante conforme entren al directo.</p>
+      <div class="hint-idx" id="rIdx">—</div>
+      <div class="card-actions">
+        <button class="act-btn" type="button" onclick="stepReel(1)">▲ Anterior</button>
+        <button class="act-btn primary" type="button" onclick="exportReelPNG()">📸 PNG Story</button>
+        <button class="act-btn" type="button" onclick="stepReel(-1)">▼ Siguiente</button>
+      </div>
+    </article>
+  </main>
+
+  <footer class="hud-bot">
+    <div class="tick-box">
+      <span class="tick-k">TOTAL 24H</span>
+      <span class="tick-v" id="tUsd">$0.00</span>
+      <span class="tick-d" id="tSc">0 SC</span>
+    </div>
+    <div class="tick-box">
+      <span class="tick-k">LÍDER ACTUAL</span>
+      <span class="tick-v" id="tLead">—</span>
+      <span class="tick-d" id="tLeadUsd">—</span>
+    </div>
+    <div class="tick-box">
+      <span class="tick-k">SUSCRIPTORES</span>
+      <span class="tick-v" id="tSubs">—</span>
+      <span class="tick-d" id="tSubsD">—</span>
+    </div>
+  </footer>
+
+<canvas id="reelCanvas" width="1080" height="1920" style="display:none"></canvas>
+
+<script>
+const CYCLE_MS = 6500;
+let items = [];       // newest first
+let curIdx = 0;
+let unseenCount = 0;
+let paused = false;
+let soundOn = false;
+let audioCtx = null;
+let elapsed = 0;
+let lastTick = Date.now();
+let touchY0 = null;
+let stats24 = null;
+const seenIds = new Set();
+
+const esc = s => String(s==null?"":s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money = v => "$" + Number(v||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", emoji: "emoji", aproximado: "aprox.", manual: "manual", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
+
+function tierFor(usd) {
+  if (usd >= 100) return { label: "MEGA SUPER CHAT · $100+", color: "#e10600", bg: "rgba(225,6,0,0.24)" };
+  if (usd >= 50) return { label: "SUPER CHAT ÉLITE · $50+", color: "#f97316", bg: "rgba(249,115,22,0.22)" };
+  if (usd >= 20) return { label: "SUPER CHAT DESTACADO · $20+", color: "#eab308", bg: "rgba(234,179,8,0.18)" };
+  if (usd >= 5) return { label: "SUPER CHAT", color: "#a1a1aa", bg: "rgba(161,161,170,0.14)" };
+  return { label: "SUPER CHAT", color: "#52525b", bg: "rgba(82,82,91,0.14)" };
+}
+
+function fmtRD(utcStr) {
+  if (!utcStr) return "—";
+  const d = new Date(utcStr.replace(" UTC", "Z").replace(" ", "T"));
+  return isNaN(d) ? utcStr : d.toLocaleTimeString("es-DO", { timeZone: "America/Santo_Domingo", hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " RD";
+}
+
+function playChime(usd) {
+  if (!soundOn) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = usd >= 50 ? 660 : (usd >= 20 ? 554 : 440);
+    g.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.35);
+    osc.connect(g); g.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime + 0.36);
+  } catch (_) {}
+}
+
+function toggleSound() {
+  soundOn = !soundOn;
+  document.getElementById("muteBtn").textContent = soundOn ? "🔊" : "🔇";
+  if (soundOn) playChime(25);
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById("pauseBtn").textContent = paused ? "▶" : "⏸";
+}
+
+function jumpToNewest() {
+  curIdx = 0; unseenCount = 0; elapsed = 0;
+  updateQueueBadge();
+  showCurrent();
+}
+
+function updateQueueBadge() {
+  const b = document.getElementById("qBadge");
+  b.textContent = `${unseenCount} nuevo${unseenCount===1?"":"s"}`;
+  b.classList.toggle("show", unseenCount > 0);
+}
+
+function stepReel(dir) {
+  if (!items.length) return;
+  curIdx = (curIdx + dir + items.length) % items.length;
+  if (curIdx === 0) { unseenCount = 0; updateQueueBadge(); }
+  elapsed = 0;
+  showCurrent();
+}
+
+function showCurrent() {
+  if (!items.length) return;
+  const s = items[curIdx];
+  const usd = Number(s.usd_equiv != null ? s.usd_equiv : s.amount_val || 0);
+  const tr = tierFor(usd);
+  document.documentElement.style.setProperty("--tier", tr.color);
+  document.documentElement.style.setProperty("--tier-bg", tr.bg);
+
+  const card = document.getElementById("reelCard");
+  card.style.animation = "none"; void card.offsetWidth; card.style.animation = "";
+
+  document.getElementById("rTier").textContent = `${s.type === "SuperSticker" ? "SUPER STICKER" : tr.label}${s.source === "ticker" ? " · TICKER" : ""}`;
+  document.getElementById("rNew").style.display = s._isNew ? "inline-flex" : "none";
+  document.getElementById("rAmt").textContent = s.amount_text || money(usd);
+  const isFx = (s.currency || "USD").toUpperCase() !== "USD" && usd > 0;
+  document.getElementById("rFx").textContent = isFx ? `≈ ${money(usd)} USD (${s.currency})` : `${s.currency || "USD"}`;
+  document.getElementById("rAuthor").textContent = s.author || "Anónimo";
+  document.getElementById("rTime").textContent = fmtRD(s.timestamp);
+  document.getElementById("rTarget").textContent = s.participant || "Sin asignar";
+  const rLbl = reasonLabels[s.match_reason] || "";
+  const rEl = document.getElementById("rReason");
+  rEl.textContent = rLbl; rEl.style.display = rLbl ? "inline-flex" : "none";
+  const mEl = document.getElementById("rMsg");
+  if (s.message && s.message.trim()) {
+    mEl.textContent = s.message;
+    mEl.classList.remove("empty");
+  } else {
+    mEl.textContent = "(Super Chat sin mensaje)";
+    mEl.classList.add("empty");
+  }
+  document.getElementById("rIdx").textContent = `${curIdx + 1} / ${items.length}`;
+}
+
+function updateBottomHUD(d) {
+  if (!d) return;
+  stats24 = d;
+  document.getElementById("tUsd").textContent = money(d.total_usd_equiv);
+  document.getElementById("tSc").textContent = `${d.total_superchats} SC`;
+  const lead = (d.leaderboard || [])[0];
+  document.getElementById("tLead").textContent = lead && lead.usd > 0 ? lead.participant.split(" ")[0].toUpperCase() : "—";
+  document.getElementById("tLeadUsd").textContent = lead && lead.usd > 0 ? money(lead.usd) : "—";
+  updateSubsTicker(d.subscribers);
+}
+
+function updateSubsTicker(subs) {
+  if (!subs || !subs.count) return;
+  document.getElementById("tSubs").textContent = Number(subs.count).toLocaleString("en-US");
+  const dl = subs.delta_1h != null ? Number(subs.delta_1h) : Number(subs.delta || 0);
+  const el = document.getElementById("tSubsD");
+  el.textContent = (dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0")) + (subs.delta_1h != null ? " (1h)" : "");
+  el.style.color = dl > 0 ? "#4ade80" : (dl < 0 ? "#f87171" : "#9898a2");
+}
+
+function wrapText(ctx, text, x, y, maxW, lineH, maxLines) {
+  const words = String(text || "").split(/\s+/);
+  let line = "", lines = [];
+  for (const w of words) {
+    const test = line ? line + " " + w : w;
+    if (ctx.measureText(test).width > maxW && line) {
+      lines.push(line);
+      line = w;
+      if (lines.length === maxLines) break;
+    } else line = test;
+  }
+  if (line && lines.length < maxLines) lines.push(line);
+  lines.forEach((ln, i) => ctx.fillText(ln, x, y + i * lineH));
+}
+
+function exportReelPNG() {
+  if (!items.length) return;
+  const s = items[curIdx];
+  const usd = Number(s.usd_equiv != null ? s.usd_equiv : s.amount_val || 0);
+  const tr = tierFor(usd);
+  const cv = document.getElementById("reelCanvas");
+  const ctx = cv.getContext("2d");
+  const W = 1080, H = 1920, pad = 76;
+
+  ctx.fillStyle = "#060607"; ctx.fillRect(0, 0, W, H);
+  const grd = ctx.createRadialGradient(W/2, 420, 60, W/2, 420, 820);
+  grd.addColorStop(0, tr.bg); grd.addColorStop(1, "rgba(6,6,7,0)");
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = tr.color; ctx.fillRect(0, 0, W, 20);
+
+  // Header
+  ctx.fillStyle = "#e10600"; ctx.fillRect(pad, 130, 175, 48);
+  ctx.fillStyle = "#fff"; ctx.font = "800 26px 'Barlow Condensed', system-ui, sans-serif";
+  ctx.fillText("EN VIVO 24/7", pad + 20, 163);
+  ctx.textAlign = "right"; ctx.fillStyle = "#a1a1aa"; ctx.font = "500 24px 'IBM Plex Mono', monospace";
+  ctx.fillText("LA CASA DE ALOFOKE 3", W - pad, 163);
+  ctx.textAlign = "left";
+
+  // Main Card
+  const cy = 280, ch = 1280;
+  ctx.fillStyle = "#121216"; ctx.fillRect(pad, cy, W - pad*2, ch);
+  ctx.strokeStyle = "#2b2b34"; ctx.lineWidth = 3; ctx.strokeRect(pad, cy, W - pad*2, ch);
+  ctx.fillStyle = tr.color; ctx.fillRect(pad, cy, W - pad*2, 16);
+
+  ctx.fillStyle = tr.color; ctx.font = "600 26px 'IBM Plex Mono', monospace";
+  ctx.fillText(tr.label, pad + 56, cy + 88);
+
+  ctx.fillStyle = "#fff"; ctx.font = "800 164px 'Barlow Condensed', system-ui, sans-serif";
+  ctx.fillText(s.amount_text || money(usd), pad + 56, cy + 258);
+
+  if ((s.currency || "USD").toUpperCase() !== "USD" && usd > 0) {
+    ctx.fillStyle = "#a1a1aa"; ctx.font = "500 30px 'IBM Plex Mono', monospace";
+    ctx.fillText(`≈ ${money(usd)} USD`, pad + 56, cy + 314);
+  }
+
+  ctx.fillStyle = "#26262e"; ctx.fillRect(pad + 56, cy + 356, W - pad*2 - 112, 2);
+  ctx.fillStyle = "#e4e4e7"; ctx.font = "600 34px 'IBM Plex Mono', monospace";
+  ctx.fillText(s.author || "Anónimo", pad + 56, cy + 416);
+  ctx.textAlign = "right"; ctx.fillStyle = "#9898a2"; ctx.font = "500 26px 'IBM Plex Mono', monospace";
+  ctx.fillText(fmtRD(s.timestamp), W - pad - 56, cy + 416);
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#26262e"; ctx.fillRect(pad + 56, cy + 450, W - pad*2 - 112, 2);
+
+  // Target badge
+  const tName = (s.participant || "Sin asignar").toUpperCase();
+  ctx.font = "800 50px 'Barlow Condensed', system-ui, sans-serif";
+  const tw = Math.min(ctx.measureText(tName).width + 52, W - pad*2 - 112);
+  ctx.fillStyle = tr.color; ctx.fillRect(pad + 56, cy + 498, tw, 76);
+  ctx.fillStyle = "#fff"; ctx.fillText(tName, pad + 82, cy + 554);
+
+  // Message
+  ctx.fillStyle = "#f4f4f5"; ctx.font = "500 48px 'Inter', system-ui, sans-serif";
+  wrapText(ctx, s.message || "(Sin mensaje)", pad + 56, cy + 668, W - pad*2 - 112, 68, 8);
+
+  // Footer ticker
+  const subs = (stats24 && stats24.subscribers) || {};
+  ctx.fillStyle = "#26262e"; ctx.fillRect(pad, 1690, W - pad*2, 2);
+  ctx.fillStyle = "#a1a1aa"; ctx.font = "500 24px 'IBM Plex Mono', monospace";
+  ctx.fillText(`TOTAL 24H: ${stats24 ? money(stats24.total_usd_equiv) : "—"}`, pad, 1748);
+  ctx.textAlign = "right";
+  ctx.fillText(`SUBS: ${subs.count ? Number(subs.count).toLocaleString("en-US") : "—"}`, W - pad, 1748);
+  ctx.textAlign = "left";
+
+  cv.toBlob(async blob => {
+    if (!blob) return;
+    const fname = `alofoke3-sc-${Date.now()}.png`;
+    const file = new File([blob], fname, { type: "image/png" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: `${s.amount_text} → ${s.participant}` }); return; } catch (_) {}
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = fname; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }, "image/png");
+}
+
+async function bootstrap() {
+  try {
+    const d = await (await fetch("/api/stats?window=24h", { cache: "no-store" })).json();
+    updateBottomHUD(d);
+    const list = (d.recent || []);
+    list.forEach(s => { if (s.id && !seenIds.has(s.id)) { seenIds.add(s.id); items.push(s); } });
+    if (!items.length) {
+      const dAll = await (await fetch("/api/stats?window=all", { cache: "no-store" })).json();
+      updateBottomHUD(dAll);
+      (dAll.recent || []).forEach(s => { if (s.id && !seenIds.has(s.id)) { seenIds.add(s.id); items.push(s); } });
+    }
+    showCurrent();
+  } catch (_) {}
+}
+
+function connectSSE() {
+  if (!("EventSource" in window)) return;
+  const dot = document.getElementById("sseDot");
+  const es = new EventSource("/api/stream");
+  es.onopen = () => dot.classList.add("on");
+  es.onerror = () => dot.classList.remove("on");
+  es.addEventListener("subs", e => {
+    try { updateSubsTicker(JSON.parse(e.data)); } catch (_) {}
+  });
+  es.addEventListener("superchat", e => {
+    try {
+      const s = JSON.parse(e.data);
+      if (!s || !s.id || seenIds.has(s.id)) return;
+      seenIds.add(s.id);
+      s._isNew = true;
+      items.unshift(s);
+      if (items.length > 120) items = items.slice(0, 120);
+      playChime(Number(s.usd_equiv || 0));
+      if (!paused && curIdx === 0) {
+        elapsed = 0; showCurrent();
+      } else {
+        unseenCount++; updateQueueBadge();
+      }
+      setTimeout(() => { s._isNew = false; }, 12000);
+      fetch("/api/stats?window=24h", { cache: "no-store" }).then(r => r.json()).then(updateBottomHUD).catch(() => {});
+    } catch (_) {}
+  });
+  es.addEventListener("override", () => {
+    fetch("/api/stats?window=24h", { cache: "no-store" }).then(r => r.json()).then(d => {
+      updateBottomHUD(d);
+      (d.recent || []).forEach(nr => {
+        const hit = items.find(x => x.id === nr.id);
+        if (hit) { hit.participant = nr.participant; hit.match_reason = nr.match_reason; }
+      });
+      showCurrent();
+    }).catch(() => {});
+  });
+}
+
+// Progress loop
+setInterval(() => {
+  const now = Date.now();
+  const dt = now - lastTick;
+  lastTick = now;
+  if (paused || items.length < 2) return;
+  elapsed += dt;
+  const pct = Math.min(100, (elapsed / CYCLE_MS) * 100);
+  document.getElementById("progFill").style.width = pct.toFixed(1) + "%";
+  if (elapsed >= CYCLE_MS) {
+    elapsed = 0;
+    curIdx = (curIdx + 1) % items.length;
+    showCurrent();
+  }
+}, 100);
+
+// Swipe & keyboard navigation
+const stg = document.getElementById("stage");
+stg.addEventListener("touchstart", e => { touchY0 = e.touches[0].clientY; }, { passive: true });
+stg.addEventListener("touchend", e => {
+  if (touchY0 == null) return;
+  const dy = touchY0 - e.changedTouches[0].clientY;
+  touchY0 = null;
+  if (Math.abs(dy) > 48) stepReel(dy > 0 ? 1 : -1);
+}, { passive: true });
+window.addEventListener("keydown", e => {
+  if (e.key === "ArrowDown" || e.key === "ArrowRight") stepReel(1);
+  else if (e.key === "ArrowUp" || e.key === "ArrowLeft") stepReel(-1);
+  else if (e.key === " ") { e.preventDefault(); togglePause(); }
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+bootstrap();
+connectSSE();
+setInterval(() => fetch("/api/stats?window=24h", { cache: "no-store" }).then(r => r.json()).then(updateBottomHUD).catch(() => {}), 25000);
 </script>
 </body>
 </html>
@@ -3437,14 +4346,19 @@ setInterval(tick, 5000);
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def _send_json(self, code, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _send_bytes(self, code, body, ctype, cache="no-store", extra_headers=None):
         self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_json(self, code, payload):
+        self._send_bytes(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _is_admin(self):
         if not ADMIN_TOKEN:
@@ -3456,6 +4370,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 tok = auth[7:].strip()
         return bool(tok) and hmac.compare_digest(tok, ADMIN_TOKEN)
 
+    def _serve_sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        q = BROKER.subscribe()
+        try:
+            init_payload = json.dumps({"subs": _compute_subs_snapshot(), "clients": BROKER.count()}, ensure_ascii=False)
+            self.wfile.write(f"event: init\ndata: {init_payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=15)
+                    self.wfile.write(msg)
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            BROKER.unsubscribe(q)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -3463,7 +4402,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         window = (qs.get("window", ["all"])[0] or "all").lower()
         vid = (qs.get("video_id", [None])[0] or None)
 
-        if path == "/api/stats":
+        if path == "/api/stream":
+            self._serve_sse()
+        elif path == "/api/stats":
             self._send_json(200, build_stats(window=window, video_id=vid))
         elif path == "/api/audit":
             st = build_stats(window=window, video_id=vid)
@@ -3471,6 +4412,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "video_id": st["video_id"],
                 "title": st["title"],
                 "window": st["window"],
+                "sse_clients": BROKER.count(),
                 "total_superchats": st["total_superchats"],
                 "total_superchats_all": st["total_superchats_all"],
                 "total_usd_equiv": st["total_usd_equiv"],
@@ -3485,33 +4427,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "fx": st["fx"],
             })
         elif path == "/api/export.csv":
-            body = build_csv()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="alofoke_superchats.csv"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(
+                200, build_csv(), "text/csv; charset=utf-8",
+                extra_headers={"Content-Disposition": 'attachment; filename="alofoke_superchats.csv"'},
+            )
+        elif path == "/reel":
+            self._send_bytes(200, REEL_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/overlay":
-            body = OVERLAY_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(200, OVERLAY_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/manifest.json":
+            self._send_bytes(200, MANIFEST_JSON.encode("utf-8"), "application/manifest+json; charset=utf-8", cache="public, max-age=3600")
+        elif path == "/sw.js":
+            self._send_bytes(200, SW_JS.encode("utf-8"), "application/javascript; charset=utf-8", cache="no-cache")
+        elif path == "/icon.svg":
+            self._send_bytes(200, ICON_SVG.encode("utf-8"), "image/svg+xml", cache="public, max-age=86400")
+        elif path == "/icon-192.png":
+            self._send_bytes(200, get_icon_png(192), "image/png", cache="public, max-age=86400")
+        elif path == "/icon-512.png":
+            self._send_bytes(200, get_icon_png(512), "image/png", cache="public, max-age=86400")
         elif path == "/health":
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
+            self._send_bytes(200, b"ok", "text/plain; charset=utf-8")
         else:
-            body = DASHBOARD_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(200, DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -3555,6 +4492,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 if __name__ == "__main__":

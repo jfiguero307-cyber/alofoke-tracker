@@ -22,9 +22,12 @@ Configúralas en **Render → tu servicio → Environment** (nunca subas claves 
 - `YT_VIDEO_ID` — Respaldo si `/live` devuelve `429` (se actualiza automáticamente).
 
 ## Rutas públicas
-- `/` — Panel principal 24/7 (`Ranking`, `Donadores`, `Audiencia`, `Análisis`, `Alofoke`).
+- `/` — Panel principal 24/7 (`Ranking`, `Donadores`, `Audiencia`, `Análisis`, `Alofoke`) + botón **Tarjeta** (PNG 9:16 / 1:1) y **Reel**.
+- `/reel` — **Reel en Vivo de Super Chats** (formato 9:16 en tiempo real vía SSE, swipe/auto-loop, chime opcional y descarga PNG Story por cada Super Chat).
+- `/api/stream` — Stream en tiempo real **SSE (Server-Sent Events)** de Super Chats, suscriptores y reasignaciones.
+- `/manifest.json`, `/sw.js`, `/icon-192.png`, `/icon-512.png`, `/icon.svg` — **PWA instalable** en iPhone/Android.
 - `/overlay` — Overlay limpio para OBS o pantalla secundaria (`/overlay?bg=dark` para fondo oscuro).
 - `/api/stats?window=all|today|24h|6h|1h` — API JSON en vivo.
-- `/api/audit` — Auditoría completa (uptime, huecos, anomalías, clasificación, suscriptores).
+- `/api/audit` — Auditoría completa (uptime, huecos, anomalías, clasificación, clientes SSE, suscriptores).
 - `/api/export.csv` — Exportación CSV completa.
 - `/health` — Health check para UptimeRobot / Render (ping cada 5 min para mantener encendido 24/7).

@@ -2507,10 +2507,17 @@ def build_stats(window="all", video_id=None):
         unassigned_recent = []
         msg_dups = {}
         by_participant = {
-            name: {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {}, "donors": {}}
+            name: {
+                "count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {},
+                "donors": {}, "micro_count": 0, "times": [], "checked_usd": 0.0, "risk_usd": 0.0,
+            }
             for name in PARTICIPANT_NAMES
         }
-        unassigned = {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {}, "donors": {}}
+        unassigned = {
+            "count": 0, "usd": 0.0, "other": {}, "currencies": {}, "curr_usd": {},
+            "donors": {}, "micro_count": 0, "times": [], "checked_usd": 0.0, "risk_usd": 0.0,
+        }
+        forensic_totals = {"checked_usd": 0.0, "active_usd": 0.0, "standard_usd": 0.0, "risk_usd": 0.0}
         global_donors = {}
         enriched_recent = []
         timestamps_in_win = []
@@ -2578,6 +2585,20 @@ def build_stats(window="all", video_id=None):
 
             ac_id = s.get("author_channel_id") or STATE["donor_by_author"].get(author)
             dp_obj = STATE["donor_profiles"].get(ac_id) if ac_id else None
+            bucket["times"].append(ep)
+            if usd_eq > 0 and usd_eq <= 5.50:
+                bucket["micro_count"] += 1
+            if dp_obj and usd_eq > 0:
+                ts_sc = int(dp_obj.get("trust_score") or 50)
+                bucket["checked_usd"] += usd_eq
+                forensic_totals["checked_usd"] += usd_eq
+                if ts_sc >= 70:
+                    forensic_totals["active_usd"] += usd_eq
+                elif ts_sc >= 45:
+                    forensic_totals["standard_usd"] += usd_eq
+                else:
+                    bucket["risk_usd"] += usd_eq
+                    forensic_totals["risk_usd"] += usd_eq
             enriched_recent.append({
                 **s, "usd_equiv": usd_eq, "fx_rate_to_usd": fx_rate, "match_reason": reason, "donor_profile": dp_obj,
             })
@@ -2627,6 +2648,44 @@ def build_stats(window="all", video_id=None):
                 key=lambda x: -x["usd"],
             )[:4]
 
+            # Objective forensic score (0-100): HHI diversity, donor age/activity, micro %, chat alignment, rhythm
+            p_usd = info["usd"]
+            p_cnt = info["count"]
+            if p_usd > 0 and info["donors"]:
+                hhi = round(sum((dn["usd"] / p_usd) ** 2 for dn in info["donors"].values()), 3)
+            else:
+                hhi = 0.0
+            div_pts = round((1.0 - min(hhi, 1.0)) * 45.0)
+            chk_u = info["checked_usd"]
+            risk_pct = round(info["risk_usd"] / chk_u * 100.0, 1) if chk_u > 0 else None
+            chk_cov_pct = round(min(100.0, chk_u / p_usd * 100.0), 1) if p_usd > 0 else 0.0
+            acct_pts = round((1.0 - info["risk_usd"] / chk_u) * 25.0) if chk_u > 0 else 12
+            micro_pct = round(info["micro_count"] / p_cnt * 100.0, 1) if p_cnt > 0 else 0.0
+            micro_pts = round(min(micro_pct / 60.0, 1.0) * 15.0)
+            gap_sc_chat = round(share - cm_share, 1) if total_mentions_all >= 20 else None
+            gap_off_chat = round(off_share - cm_share, 1) if (total_mentions_all >= 20 and off_p > 0) else None
+            if gap_sc_chat is not None:
+                align_pts = int(round(max(0.0, 15.0 - max(0.0, gap_sc_chat - 15.0) * 0.5)))
+            else:
+                align_pts = 10
+            mech_flag = False
+            pts_times = sorted(info["times"])
+            if len(pts_times) >= 4:
+                dts = [pts_times[i] - pts_times[i - 1] for i in range(1, len(pts_times)) if pts_times[i] > pts_times[i - 1]]
+                if len(dts) >= 3:
+                    avg_dt = sum(dts) / len(dts)
+                    if 3.0 <= avg_dt <= 600.0:
+                        var_dt = sum((x - avg_dt) ** 2 for x in dts) / len(dts)
+                        cv = (var_dt ** 0.5) / avg_dt
+                        if cv < 0.25:
+                            mech_flag = True
+            if p_cnt > 0:
+                org_score = max(0, min(100, div_pts + acct_pts + micro_pts + align_pts - (10 if mech_flag else 0)))
+                org_label = "ORGÁNICO" if org_score >= 65 else ("MIXTO" if org_score >= 40 else "CONCENTRADO")
+            else:
+                org_score = None
+                org_label = "SIN DATOS"
+
             ranked.append({
                 "participant": name,
                 "eliminated": name in ELIMINATED_NAMES,
@@ -2647,6 +2706,17 @@ def build_stats(window="all", video_id=None):
                 "official_delta": off_info.get("delta"),
                 "official_rank": off_info.get("rank"),
                 "official_share_pct": off_share,
+                "forensic": {
+                    "organic_score": org_score,
+                    "label": org_label,
+                    "hhi": hhi,
+                    "micro_pct": micro_pct,
+                    "risk_pct": risk_pct,
+                    "checked_cov_pct": chk_cov_pct,
+                    "gap_sc_chat": gap_sc_chat,
+                    "gap_off_chat": gap_off_chat,
+                    "mechanical_rhythm": mech_flag,
+                },
             })
 
         ranked.sort(key=lambda x: (-x["usd"], -x["count"], -x["chat_mentions"], x["participant"]))
@@ -2744,6 +2814,14 @@ def build_stats(window="all", video_id=None):
             "anomalies": {
                 "duplicate_bursts": duplicate_bursts,
                 "cross_team_donors": cross_team,
+                "forensic_summary": {
+                    "checked_usd": round(forensic_totals["checked_usd"], 2),
+                    "active_usd": round(forensic_totals["active_usd"], 2),
+                    "standard_usd": round(forensic_totals["standard_usd"], 2),
+                    "risk_usd": round(forensic_totals["risk_usd"], 2),
+                    "profiles_checked": len(STATE["donor_profiles"]),
+                    "profiles_risk": sum(1 for dp in STATE["donor_profiles"].values() if int(dp.get("trust_score") or 50) < 45),
+                },
             },
             "uptime": {
                 "pct_24h": uptime_pct,
@@ -3271,6 +3349,23 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <!-- Full Analytics View -->
   <section class="analysis-view" id="analysisView">
+    <div class="an-block" style="border-right:none">
+      <div class="an-title">AUDITORÍA FORENSE: ¿APOYO ORGÁNICO O CONCENTRADO? <span id="forMeta">Evaluando cuentas públicas...</span></div>
+      <div style="font-family:var(--font-mono);font-size:10px;color:var(--muted);margin-bottom:10px;line-height:1.4">
+        Indicadores estadísticos públicos (diversidad HHI, antigüedad de cuentas donadoras, micro-donaciones ≤$5, ritmo temporal y brecha chat vs SC vs oficial). <b>No prueba</b> quién paga ni fraude, solo evidencia patrones concentrados o inusuales.
+      </div>
+      <div class="status-row" id="forSummary" style="margin-bottom:12px"></div>
+      <div class="cmp-head" style="grid-template-columns:minmax(120px,1.25fr) 118px 88px 82px 72px 86px">
+        <span>PARTICIPANTE</span>
+        <span class="r">ORGÁNICO</span>
+        <span class="r">HHI / #1</span>
+        <span class="r cmp-hide-m">$ RIESGO</span>
+        <span class="r cmp-hide-m">≤$5</span>
+        <span class="r">BRECHA</span>
+      </div>
+      <div id="forRows"></div>
+    </div>
+
     <div class="an-grid">
       <div class="an-block">
         <div class="an-title">USD POR HORA (UTC) <span id="hourlyMeta">Baseline 0</span></div>
@@ -3797,6 +3892,33 @@ function render(d) {
   document.getElementById("spikesList").innerHTML = timeline.length
     ? timeline.slice(0, 14).map(ev => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(ev.kind||"evento")}</span> ${esc(ev.text)} <span style="color:var(--muted)">(${fmtTime(ev.timestamp)})</span></div>`).join("")
     : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin picos ni rebases detectados aún en ventanas de 5 min.</div>`;
+
+  const fs = (d.anomalies && d.anomalies.forensic_summary) || {};
+  document.getElementById("forMeta").textContent = `${fs.profiles_checked||0} cuenta(s) auditadas · ${fs.profiles_risk||0} recientes/riesgo`;
+  document.getElementById("forSummary").innerHTML = `
+    <div class="st-tile"><div class="k">$ DE CUENTAS ACTIVAS (≥70)</div><div class="v ok">${money(fs.active_usd)}</div></div>
+    <div class="st-tile"><div class="k">$ DE CUENTAS ESTÁNDAR</div><div class="v">${money(fs.standard_usd)}</div></div>
+    <div class="st-tile"><div class="k">$ DE CUENTAS NUEVAS/RIESGO</div><div class="v ${(fs.risk_usd||0)>0?'bad':'off'}">${money(fs.risk_usd)}</div></div>
+    <div class="st-tile"><div class="k">TOTAL $ AUDITADO</div><div class="v">${money(fs.checked_usd)}</div></div>`;
+  const forItems = lb.filter(x => x.count > 0 && x.forensic && x.forensic.organic_score != null);
+  document.getElementById("forRows").innerHTML = forItems.length
+    ? forItems.map(x => {
+        const f = x.forensic;
+        const sc = f.organic_score;
+        const col = sc >= 65 ? "var(--ok)" : (sc >= 40 ? "var(--warn)" : "var(--bad)");
+        const rTxt = f.risk_pct != null ? `${f.risk_pct.toFixed(0)}%` : "pend.";
+        const gapVal = f.gap_sc_chat != null ? `${f.gap_sc_chat>0?"+":""}${f.gap_sc_chat.toFixed(0)}pp` : "—";
+        const mech = f.mechanical_rhythm ? ` <span class="whale-badge" title="Intervalos muy uniformes entre SC seguidos">RITMO</span>` : "";
+        return `<div class="cmp-row" style="grid-template-columns:minmax(120px,1.25fr) 118px 88px 82px 72px 86px">
+          <span class="cmp-name">${esc(x.participant)}${mech}</span>
+          <span class="r" style="color:${col};font-weight:600">${sc}/100 · ${esc(f.label)}</span>
+          <span class="r">${Number(f.hhi||0).toFixed(2)} · ${Number(x.whale_pct||0).toFixed(0)}%</span>
+          <span class="r cmp-hide-m">${esc(rTxt)}</span>
+          <span class="r cmp-hide-m">${Number(f.micro_pct||0).toFixed(0)}%</span>
+          <span class="r">${esc(gapVal)}</span>
+        </div>`;
+      }).join("")
+    : `<div class="empty" style="padding:10px 0">Esperando Super Chats asignados en esta ventana para auditar.</div>`;
 
   const off = d.official || {};
   document.getElementById("offMeta").textContent = off.cut_title ? `Corte oficial: ${off.cut_title} · ${d.total_chat_mentions||0} menc.` : (off.error || "Cargando...");

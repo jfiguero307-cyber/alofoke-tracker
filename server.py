@@ -299,6 +299,8 @@ SUBS_STATE = {
     "error": None,
     "last_persist_ts": 0.0,
     "last_meta_ts": 0.0,
+    "last_daily_ts": 0.0,
+    "daily_history": [],  # official daily rows since pre-show/Day 1 from SocialBlade tRPC
     "history": [],  # list of {"t": epoch, "count": int, "likes": int|None, "viewers": int|None}
 }
 
@@ -1847,9 +1849,62 @@ def fetch_channel_subscribers():
     flush_gift_rollups()
 
 
+def fetch_daily_subscriber_history(force=False):
+    """Fetch official daily YouTube subscriber history since Day 1 (Nov 23, 2026) via SocialBlade tRPC."""
+    now_ts = time.time()
+    with SUBS_LOCK:
+        cid = SUBS_STATE["channel_id"] or CHANNEL_ID
+        if not force and SUBS_STATE["daily_history"] and (now_ts - SUBS_STATE["last_daily_ts"]) < 1800:
+            return
+    try:
+        inp = json.dumps({"json": {"id": cid, "limit": 60}})
+        url = f"https://socialblade.com/api/trpc/youtube.history?input={urllib.parse.quote(inp)}"
+        hdrs = {
+            "Referer": "https://socialblade.com/youtube/handle/alofokeradioshow",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        raw = json.loads(http_get(url, extra_headers=hdrs))
+        rows = raw.get("result", {}).get("data", {}).get("json") or []
+        parsed = []
+        prev_s = None
+        for r in rows:
+            dt_s = str(r.get("date") or "")[:10]
+            if not dt_s or dt_s < "2026-11-21":
+                continue
+            subs = int(r.get("subscribers") or 0)
+            if subs <= 0:
+                continue
+            delta = (subs - prev_s) if prev_s is not None else 0
+            prev_s = subs
+            day_num = None
+            try:
+                d_obj = datetime.date.fromisoformat(dt_s)
+                diff = (d_obj - datetime.date(2026, 11, 23)).days
+                if diff >= 0:
+                    day_num = diff + 1
+            except Exception:
+                pass
+            parsed.append({
+                "date": dt_s,
+                "day_num": day_num,
+                "subscribers": subs,
+                "delta": delta,
+                "views": int(r.get("views") or 0),
+                "videos": int(r.get("videos") or 0),
+            })
+        if parsed:
+            with SUBS_LOCK:
+                SUBS_STATE["daily_history"] = parsed
+                SUBS_STATE["last_daily_ts"] = now_ts
+    except Exception:
+        with SUBS_LOCK:
+            SUBS_STATE["last_daily_ts"] = now_ts - 1500
+
+
 def subscriber_loop():
     while True:
         try:
+            fetch_daily_subscriber_history(force=False)
             fetch_channel_subscribers()
         except Exception as exc:
             with SUBS_LOCK:
@@ -2342,6 +2397,7 @@ def _compute_subs_snapshot():
     now_ep = time.time()
     with SUBS_LOCK:
         hist = list(SUBS_STATE["history"])
+        daily = list(SUBS_STATE["daily_history"])
         cur = SUBS_STATE["count"]
         cur_likes = SUBS_STATE["likes"]
         start_c = SUBS_STATE["start_count"]
@@ -2349,12 +2405,27 @@ def _compute_subs_snapshot():
         delta_1h = None
         delta_24h = None
         delta_24h_span_hours = None
+        intraday_delta = None
         max_24h = None
         min_24h = None
         lost_from_peak_24h = None
         subs_per_hour = None
         likes_delta_1h = None
         likes_per_hour = None
+        day1_count = None
+        day1_delta = None
+        daily_24h_delta = None
+        daily_24h_label = None
+        if daily:
+            d1_rows = [r for r in daily if r["date"] == "2026-11-23"]
+            day1_count = d1_rows[0]["subscribers"] if d1_rows else daily[0]["subscribers"]
+            if cur is not None:
+                day1_delta = cur - day1_count
+            elif daily:
+                day1_delta = daily[-1]["subscribers"] - day1_count
+            if len(daily) >= 2:
+                daily_24h_delta = daily[-1]["subscribers"] - daily[-2]["subscribers"]
+                daily_24h_label = f"{daily[-2]['date']} → {daily[-1]['date']}"
         if cur is not None and hist:
             h1 = [p for p in hist if p["t"] <= now_ep - 3300]
             ref_1h = h1[-1] if h1 else (hist[0] if (now_ep - hist[0]["t"]) >= 180 else None)
@@ -2375,8 +2446,12 @@ def _compute_subs_snapshot():
                 max_24h = max(counts_24)
                 min_24h = min(counts_24)
                 lost_from_peak_24h = cur - max_24h
-                delta_24h = cur - h24[0]["count"]
-                delta_24h_span_hours = round(max(now_ep - h24[0]["t"], 0.0) / 3600.0, 2)
+                intraday_delta = cur - h24[0]["count"]
+                delta_24h = daily_24h_delta if daily_24h_delta is not None else intraday_delta
+                delta_24h_span_hours = 24.0 if daily_24h_delta is not None else round(max(now_ep - h24[0]["t"], 0.0) / 3600.0, 2)
+        elif daily_24h_delta is not None:
+            delta_24h = daily_24h_delta
+            delta_24h_span_hours = 24.0
 
         marathon_hours = None
         marathon_day = None
@@ -2405,6 +2480,12 @@ def _compute_subs_snapshot():
             "delta_1h": delta_1h,
             "delta_24h": delta_24h,
             "delta_24h_span_hours": delta_24h_span_hours,
+            "daily_24h_delta": daily_24h_delta,
+            "daily_24h_label": daily_24h_label,
+            "intraday_delta": intraday_delta,
+            "day1_count": day1_count,
+            "day1_delta": day1_delta,
+            "daily_history": daily,
             "max_24h": max_24h,
             "min_24h": min_24h,
             "lost_from_peak_24h": lost_from_peak_24h,
@@ -2917,6 +2998,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <link rel="manifest" href="/manifest.json" />
 <link rel="icon" type="image/svg+xml" href="/icon.svg" />
 <link rel="apple-touch-icon" href="/icon-192.png" />
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 <title>La Casa de Alofoke 3 · Plataforma 24/7</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -3346,23 +3428,28 @@ DASHBOARD_HTML = r"""<!doctype html>
               <span id="tvLiveDelta" style="font-size:10.5px">—</span>
             </div>
             <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-              <button class="w-pill" type="button" data-tf="15m" onclick="setTvTf('15m')">15m</button>
-              <button class="w-pill" type="button" data-tf="1h" onclick="setTvTf('1h')">1h</button>
-              <button class="w-pill" type="button" data-tf="6h" onclick="setTvTf('6h')">6h</button>
-              <button class="w-pill on" type="button" data-tf="24h" onclick="setTvTf('24h')">24h</button>
-              <span style="width:1px;height:14px;background:#2a2b34;margin:0 2px"></span>
-              <button class="w-pill on" type="button" id="tvModeArea" onclick="setTvMode('area')">Línea</button>
-              <button class="w-pill" type="button" id="tvModeCandle" onclick="setTvMode('candle')">Velas</button>
+              <button class="w-pill on" type="button" id="tvViewDaily" onclick="setTvView('daily')">Desde Día 1</button>
+              <button class="w-pill" type="button" id="tvViewLive" onclick="setTvView('live')">En Vivo</button>
+              <button class="w-pill" type="button" onclick="resetTvZoom()">Reset</button>
             </div>
           </div>
-          <div class="tv-ohlc" id="tvOhlc">O — · H — · L — · C —</div>
-          <div class="tv-wrap">
-            <canvas id="subsChartCanvas"></canvas>
-            <div class="tv-tip" id="subsTip"></div>
+          <div class="tv-ohlc" id="tvOhlc">Cargando histórico oficial desde el Día 1 (23 Nov 2026)...</div>
+          <div id="tvSubsContainer" style="width:100%;height:300px;position:relative"></div>
+          <div style="font-family:var(--font-mono);font-size:9.5px;color:#6f7380;margin-top:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
+            <span>Fuente: SocialBlade (API oficial diaria) + socialcounts.org (vivo)</span>
+            <span>Rueda/pellizco para zoom · arrastra para mover</span>
           </div>
         </div>
-        <div class="an-title" style="margin-top:14px">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">YouTube live</span></div>
-        <div class="tv-wrap sm"><canvas id="likesChartCanvas"></canvas></div>
+        <div class="an-title" style="margin-top:14px">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">TradingView Chart</span></div>
+        <div id="tvLikesContainer" style="width:100%;height:160px;position:relative"></div>
+      </div>
+    </div>
+
+    <div class="an-block" style="border-right:none">
+      <div class="an-title">HISTORIAL OFICIAL DÍA POR DÍA (DESDE DÍA 1 · 23 NOV 2026) <span id="dailySubsMeta">SocialBlade / YouTube API</span></div>
+      <div style="max-height:280px;overflow-y:auto">
+        <div class="day-row head" style="grid-template-columns:138px 82px 98px minmax(0,1fr) 62px"><span>DÍA / FECHA</span><span class="r">Δ DIARIO</span><span class="r">SUSCRIPTORES</span><span>VISTAS TOTALES</span><span class="r day-hide-m">VIDEOS</span></div>
+        <div id="dailySubsRows"></div>
       </div>
     </div>
 
@@ -3663,264 +3750,162 @@ function renderSubsGauge(subs, compact) {
   </svg>`;
 }
 
-let tvMode = "area";
-let tvTf = "24h";
-let tvHoverIdx = -1;
-let tvLastPts = [];
+let tvView = "daily";
+let tvSubsChart = null, tvSubsArea = null, tvSubsHist = null;
+let tvLikesChart = null, tvLikesArea = null;
 let tvLastSubs = null;
 
-function setTvMode(m) {
-  tvMode = m;
-  document.getElementById("tvModeArea").classList.toggle("on", m === "area");
-  document.getElementById("tvModeCandle").classList.toggle("on", m === "candle");
+function setTvView(v) {
+  tvView = v;
+  document.getElementById("tvViewDaily").classList.toggle("on", v === "daily");
+  document.getElementById("tvViewLive").classList.toggle("on", v === "live");
   drawTradingSubs(tvLastSubs);
 }
-function setTvTf(tf) {
-  tvTf = tf;
-  document.querySelectorAll("[data-tf]").forEach(b => b.classList.toggle("on", b.dataset.tf === tf));
-  drawTradingSubs(tvLastSubs);
-}
-function filterTvPoints(hist, key) {
-  const valid = (hist || []).filter(p => p && p[key] != null && p.t != null).map(p => ({ t: Number(p.t), v: Number(p[key]) }));
-  if (!valid.length) return [];
-  const nowS = valid[valid.length - 1].t;
-  const spans = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400 };
-  const cut = nowS - (spans[tvTf] || 86400);
-  const filt = valid.filter(p => p.t >= cut);
-  return filt.length >= 2 ? filt : valid;
-}
-function buildCandles(pts, maxBars) {
-  if (pts.length <= 2) return pts.map(p => ({ t: p.t, o: p.v, h: p.v, l: p.v, c: p.v, d: 0 }));
-  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
-  const nBars = Math.min(maxBars || 24, Math.max(4, Math.floor(pts.length / 2) || 4));
-  const step = Math.max((t1 - t0) / nBars, 1);
-  const bars = [];
-  for (let i = 0; i < nBars; i++) {
-    const a = t0 + i * step, b = (i === nBars - 1) ? t1 + 1 : t0 + (i + 1) * step;
-    const grp = pts.filter(p => p.t >= a && p.t < b);
-    if (!grp.length) continue;
-    const vs = grp.map(x => x.v);
-    const o = grp[0].v, c = grp[grp.length - 1].v;
-    bars.push({ t: grp[grp.length - 1].t, o, h: Math.max(...vs), l: Math.min(...vs), c, d: c - o });
-  }
-  // Connect open to previous close for smooth trading candle continuity
-  for (let i = 1; i < bars.length; i++) {
-    bars[i].o = bars[i - 1].c;
-    bars[i].h = Math.max(bars[i].h, bars[i].o, bars[i].c);
-    bars[i].l = Math.min(bars[i].l, bars[i].o, bars[i].c);
-    bars[i].d = bars[i].c - bars[i].o;
-  }
-  return bars;
+function resetTvZoom() {
+  if (tvSubsChart) tvSubsChart.timeScale().fitContent();
+  if (tvLikesChart) tvLikesChart.timeScale().fitContent();
 }
 
-function drawTradingCanvas(canvasId, tipId, pts, mode, isSubs) {
-  const cv = document.getElementById(canvasId);
-  if (!cv) return;
-  const rect = cv.parentElement.getBoundingClientRect();
-  const W = Math.max(260, Math.floor(rect.width || 560));
-  const H = Math.max(120, Math.floor(rect.height || 220));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  cv.width = W * dpr; cv.height = H * dpr;
-  const ctx = cv.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  // Dark trading terminal background
-  ctx.fillStyle = "#0b0c0f";
-  ctx.fillRect(0, 0, W, H);
-
-  if (pts.length < 2) {
-    ctx.fillStyle = "#71717a";
-    ctx.font = "500 11px 'IBM Plex Mono', monospace";
-    ctx.textAlign = "center";
-    ctx.fillText("Esperando 2+ muestras en vivo (c/20s)...", W / 2, H / 2);
-    ctx.textAlign = "left";
-    return;
-  }
-
-  const axisW = 74, padL = 8, padT = 14, padB = 22;
-  const plotW = W - padL - axisW;
-  const volH = mode === "candle" ? 26 : 0;
-  const plotH = H - padT - padB - volH;
-
-  const isCandles = mode === "candle";
-  const data = isCandles ? buildCandles(pts, Math.max(10, Math.min(36, Math.floor(plotW / 14)))) : pts;
-  const vals = isCandles ? data.flatMap(b => [b.h, b.l]) : data.map(p => p.v);
-  let minV = Math.min(...vals), maxV = Math.max(...vals);
-  const rawSpan = maxV - minV;
-  const padV = rawSpan === 0 ? Math.max(10, Math.round(maxV * 0.0001)) : rawSpan * 0.14;
-  minV -= padV; maxV += padV;
-  const span = Math.max(maxV - minV, 1);
-
-  const openV = isCandles ? data[0].o : data[0].v;
-  const closeV = isCandles ? data[data.length - 1].c : data[data.length - 1].v;
-  const net = closeV - openV;
-  const mainCol = net > 0 ? "#22c55e" : (net < 0 ? "#ef4444" : "#94a3b8");
-
-  const yOf = v => padT + (1 - (v - minV) / span) * plotH;
-  const xOf = i => isCandles
-    ? padL + ((i + 0.5) / data.length) * plotW
-    : padL + (i / Math.max(data.length - 1, 1)) * plotW;
-
-  // Horizontal dashed grid + Y-axis labels
-  const gridN = isSubs ? 5 : 3;
-  ctx.font = "500 9.5px 'IBM Plex Mono', monospace";
-  for (let g = 0; g <= gridN; g++) {
-    const f = g / gridN;
-    const val = maxV - f * span;
-    const y = padT + f * plotH;
-    ctx.strokeStyle = "#1c1e26"; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
-    ctx.fillStyle = "#6f7380"; ctx.textAlign = "left";
-    ctx.fillText(Math.round(val).toLocaleString("en-US"), padL + plotW + 6, y + 3);
-  }
-
-  // Right axis separator & bottom time ticks
-  ctx.strokeStyle = "#262833";
-  ctx.beginPath(); ctx.moveTo(padL + plotW, padT); ctx.lineTo(padL + plotW, H - padB); ctx.stroke();
-  const tSteps = Math.min(4, Math.max(2, Math.floor(plotW / 120)));
-  ctx.fillStyle = "#6f7380"; ctx.textAlign = "center";
-  for (let i = 0; i < tSteps; i++) {
-    const idx = Math.round((i / (tSteps - 1)) * (data.length - 1));
-    const lbl = new Date(data[idx].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    ctx.fillText(lbl, Math.max(padL + 18, Math.min(padL + plotW - 18, xOf(idx))), H - 7);
-  }
-
-  // Dotted baseline (open price)
-  const yOpen = yOf(openV);
-  ctx.save();
-  ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = "rgba(148,163,184,0.35)";
-  ctx.beginPath(); ctx.moveTo(padL, yOpen); ctx.lineTo(padL + plotW, yOpen); ctx.stroke();
-  ctx.restore();
-
-  if (isCandles) {
-    const bw = Math.max(4, Math.min(18, (plotW / data.length) * 0.62));
-    const maxD = Math.max(...data.map(b => Math.abs(b.d)), 1);
-    data.forEach((b, i) => {
-      const cx = xOf(i);
-      const col = b.c > b.o ? "#22c55e" : (b.c < b.o ? "#ef4444" : "#94a3b8");
-      ctx.strokeStyle = col; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.moveTo(cx, yOf(b.h)); ctx.lineTo(cx, yOf(b.l)); ctx.stroke();
-      const top = yOf(Math.max(b.o, b.c));
-      const bot = yOf(Math.min(b.o, b.c));
-      ctx.fillStyle = col;
-      ctx.fillRect(cx - bw / 2, top, bw, Math.max(2, bot - top));
-      // Delta histogram bar
-      const vh = Math.max(2, (Math.abs(b.d) / maxD) * (volH - 6));
-      ctx.globalAlpha = 0.42;
-      ctx.fillRect(cx - bw / 2, padT + plotH + volH - vh, bw, vh);
-      ctx.globalAlpha = 1;
+function _ensureTvSubsChart() {
+  const el = document.getElementById("tvSubsContainer");
+  if (!el || typeof LightweightCharts === "undefined") return false;
+  if (!tvSubsChart) {
+    tvSubsChart = LightweightCharts.createChart(el, {
+      layout: { background: { color: "#0b0c0f" }, textColor: "#9ca3af", fontFamily: "IBM Plex Mono, monospace", fontSize: 10 },
+      grid: { vertLines: { color: "#1a1c24" }, horzLines: { color: "#1a1c24" } },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: "#262833", scaleMargins: { top: 0.1, bottom: 0.28 } },
+      timeScale: { borderColor: "#262833", timeVisible: true, secondsVisible: false },
+      handleScroll: true,
+      handleScale: true,
+      autoSize: true,
     });
-  } else {
-    // Gradient area fill + crisp trading line
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    grad.addColorStop(0, net > 0 ? "rgba(34,197,94,0.28)" : (net < 0 ? "rgba(239,68,68,0.28)" : "rgba(148,163,184,0.18)"));
-    grad.addColorStop(1, "rgba(11,12,15,0)");
-    ctx.beginPath();
-    data.forEach((p, i) => { if (i === 0) ctx.moveTo(xOf(i), yOf(p.v)); else ctx.lineTo(xOf(i), yOf(p.v)); });
-    ctx.lineTo(xOf(data.length - 1), padT + plotH);
-    ctx.lineTo(xOf(0), padT + plotH);
-    ctx.closePath();
-    ctx.fillStyle = grad; ctx.fill();
-
-    ctx.beginPath();
-    data.forEach((p, i) => { if (i === 0) ctx.moveTo(xOf(i), yOf(p.v)); else ctx.lineTo(xOf(i), yOf(p.v)); });
-    ctx.strokeStyle = mainCol; ctx.lineWidth = 2.2; ctx.lineJoin = "round"; ctx.stroke();
-
-    // Live dot on right edge
-    const lx = xOf(data.length - 1), ly = yOf(closeV);
-    ctx.fillStyle = mainCol; ctx.globalAlpha = 0.25;
-    ctx.beginPath(); ctx.arc(lx, ly, 7, 0, Math.PI * 2); ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.beginPath(); ctx.arc(lx, ly, 3.2, 0, Math.PI * 2); ctx.fill();
+    tvSubsArea = tvSubsChart.addAreaSeries({
+      lineWidth: 2,
+      priceFormat: { type: "custom", formatter: v => Math.round(v).toLocaleString("en-US") },
+    });
+    tvSubsHist = tvSubsChart.addHistogramSeries({
+      priceScaleId: "delta",
+      priceFormat: { type: "volume" },
+      scaleMargins: { top: 0.78, bottom: 0 },
+    });
+    tvSubsChart.priceScale("delta").applyOptions({ scaleMargins: { top: 0.78, bottom: 0 }, visible: false });
+    tvSubsChart.subscribeCrosshairMove(param => {
+      if (!param || !param.time || !param.seriesData) return;
+      const a = param.seriesData.get(tvSubsArea);
+      const h = param.seriesData.get(tvSubsHist);
+      if (a && a.value != null) {
+        const tm = typeof param.time === "string" ? param.time : new Date(param.time * 1000).toLocaleString("es-DO", { timeZone: "America/Santo_Domingo", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+        const dTxt = h && h.value != null ? ` · Δ ${h.value >= 0 ? "+" : ""}${Math.round(h.value).toLocaleString("en-US")}` : "";
+        document.getElementById("tvOhlc").textContent = `${tm} · Suscriptores: ${Math.round(a.value).toLocaleString("en-US")}${dTxt}`;
+      }
+    });
   }
+  return true;
+}
 
-  // Live price dashed horizontal line + pinned pill on right Y axis
-  const yLast = yOf(closeV);
-  ctx.save();
-  ctx.setLineDash([3, 3]);
-  ctx.strokeStyle = mainCol; ctx.globalAlpha = 0.55;
-  ctx.beginPath(); ctx.moveTo(padL, yLast); ctx.lineTo(padL + plotW, yLast); ctx.stroke();
-  ctx.restore();
-  ctx.fillStyle = mainCol;
-  ctx.fillRect(padL + plotW, Math.max(padT - 8, Math.min(padT + plotH - 9, yLast - 9)), axisW - 2, 17);
-  ctx.fillStyle = "#080809"; ctx.font = "700 9.5px 'IBM Plex Mono', monospace"; ctx.textAlign = "left";
-  ctx.fillText(Math.round(closeV).toLocaleString("en-US"), padL + plotW + 5, Math.max(padT + 4, Math.min(padT + plotH + 3, yLast + 3)));
-
-  // Hover crosshair (subs chart only)
-  const tip = tipId ? document.getElementById(tipId) : null;
-  if (isSubs && tvHoverIdx >= 0 && tvHoverIdx < data.length) {
-    const it = data[tvHoverIdx];
-    const hx = xOf(tvHoverIdx);
-    const hv = isCandles ? it.c : it.v;
-    const hy = yOf(hv);
-    ctx.save();
-    ctx.setLineDash([2, 2]); ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + plotH); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(padL, hy); ctx.lineTo(padL + plotW, hy); ctx.stroke();
-    ctx.restore();
-    if (tip) {
-      const tm = new Date(it.t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      const dl = (hv - openV);
-      tip.textContent = `${tm} · ${Math.round(hv).toLocaleString("en-US")} (${dl>=0?"+":""}${Math.round(dl).toLocaleString("en-US")})`;
-      tip.style.display = "block";
-      tip.style.left = Math.min(W - 180, Math.max(8, hx + 10)) + "px";
-      tip.style.top = Math.max(6, hy - 28) + "px";
-    }
-  } else if (tip) {
-    tip.style.display = "none";
+function _ensureTvLikesChart() {
+  const el = document.getElementById("tvLikesContainer");
+  if (!el || typeof LightweightCharts === "undefined") return false;
+  if (!tvLikesChart) {
+    tvLikesChart = LightweightCharts.createChart(el, {
+      layout: { background: { color: "#0b0c0f" }, textColor: "#9ca3af", fontFamily: "IBM Plex Mono, monospace", fontSize: 10 },
+      grid: { vertLines: { color: "#1a1c24" }, horzLines: { color: "#1a1c24" } },
+      rightPriceScale: { borderColor: "#262833" },
+      timeScale: { borderColor: "#262833", timeVisible: true, secondsVisible: false },
+      autoSize: true,
+    });
+    tvLikesArea = tvLikesChart.addAreaSeries({
+      lineColor: "#d4d4d8", topColor: "rgba(212,212,216,0.22)", bottomColor: "rgba(11,12,15,0)", lineWidth: 2,
+      priceFormat: { type: "custom", formatter: v => Math.round(v).toLocaleString("en-US") },
+    });
   }
-
-  // Update header OHLC strip for main subs chart
-  if (isSubs) {
-    tvLastPts = data;
-    const oEl = document.getElementById("tvOhlc");
-    const pEl = document.getElementById("tvLivePrice");
-    const dEl = document.getElementById("tvLiveDelta");
-    const pct = openV > 0 ? (net / openV * 100) : 0;
-    const hiV = Math.max(...vals), loV = Math.min(...vals);
-    if (pEl) { pEl.textContent = Math.round(closeV).toLocaleString("en-US"); pEl.style.color = mainCol; }
-    if (dEl) { dEl.textContent = `${net>0?"▲ +":(net<0?"▼ ":"")}${Math.round(net).toLocaleString("en-US")} (${pct>=0?"+":""}${pct.toFixed(3)}%)`; dEl.style.color = mainCol; }
-    if (oEl) oEl.textContent = `O ${Math.round(openV).toLocaleString("en-US")} · H ${Math.round(hiV).toLocaleString("en-US")} · L ${Math.round(loV).toLocaleString("en-US")} · C ${Math.round(closeV).toLocaleString("en-US")} · ${pts.length} pts`;
-  }
+  return true;
 }
 
 function drawTradingSubs(subs) {
   if (!subs) return;
   tvLastSubs = subs;
-  const pts = filterTvPoints(subs.history, "count");
-  drawTradingCanvas("subsChartCanvas", "subsTip", pts, tvMode, true);
-  const lPts = filterTvPoints(subs.history, "likes");
-  drawTradingCanvas("likesChartCanvas", null, lPts, "area", false);
+  const el = document.getElementById("tvSubsContainer");
+  if (!el) return;
+  if (typeof LightweightCharts === "undefined") {
+    el.innerHTML = `<div class="empty">No se pudo cargar TradingView Lightweight Charts (bloqueo de red/CDN).</div>`;
+    return;
+  }
+  if (_ensureTvSubsChart()) {
+    if (tvView === "daily" && (subs.daily_history || []).length) {
+      const dh = subs.daily_history;
+      const areaData = dh.map(r => ({ time: r.date, value: Number(r.subscribers) }));
+      const histData = dh.map(r => ({
+        time: r.date,
+        value: Number(r.delta || 0),
+        color: r.delta > 0 ? "rgba(34,197,94,0.75)" : (r.delta < 0 ? "rgba(239,68,68,0.88)" : "rgba(148,163,184,0.35)"),
+      }));
+      const lastD = dh[dh.length - 1];
+      const net24 = dh.length >= 2 ? (lastD.subscribers - dh[dh.length - 2].subscribers) : 0;
+      const isDown = net24 < 0;
+      tvSubsArea.applyOptions({
+        lineColor: isDown ? "#ef4444" : "#22c55e",
+        topColor: isDown ? "rgba(239,68,68,0.25)" : "rgba(34,197,94,0.25)",
+        bottomColor: "rgba(11,12,15,0)",
+      });
+      tvSubsArea.setData(areaData);
+      tvSubsHist.setData(histData);
+      tvSubsChart.timeScale().applyOptions({ timeVisible: false });
+      tvSubsChart.timeScale().fitContent();
+      const d1 = subs.day1_count || dh[0].subscribers;
+      const d1Diff = lastD.subscribers - d1;
+      document.getElementById("tvLivePrice").textContent = (subs.count ? Number(subs.count) : lastD.subscribers).toLocaleString("en-US");
+      document.getElementById("tvLivePrice").style.color = isDown ? "#ef4444" : "#22c55e";
+      document.getElementById("tvLiveDelta").textContent = `24h: ${net24>=0?"+":""}${net24.toLocaleString("en-US")} · Día 1: ${d1Diff>=0?"+":""}${d1Diff.toLocaleString("en-US")}`;
+      document.getElementById("tvLiveDelta").style.color = isDown ? "#ef4444" : "#22c55e";
+      document.getElementById("tvOhlc").textContent = `Día 1 (23 nov): ${Number(d1).toLocaleString("en-US")} · Pico: ${Math.max(...dh.map(x=>x.subscribers)).toLocaleString("en-US")} · Hoy: ${lastD.subscribers.toLocaleString("en-US")} (${net24>=0?"+":""}${net24.toLocaleString("en-US")})`;
+    } else {
+      const h = (subs.history || []).filter(p => p && p.t && p.count != null);
+      const dedup = [];
+      let lastT = 0;
+      for (const p of h) {
+        const ts = Math.floor(Number(p.t));
+        if (ts > lastT) { dedup.push({ time: ts, value: Number(p.count) }); lastT = ts; }
+      }
+      if (dedup.length) {
+        const net = dedup[dedup.length - 1].value - dedup[0].value;
+        const isDown = net < 0;
+        const hData = dedup.map((p, i) => {
+          const dv = i === 0 ? 0 : p.value - dedup[i - 1].value;
+          return { time: p.time, value: dv, color: dv > 0 ? "rgba(34,197,94,0.7)" : (dv < 0 ? "rgba(239,68,68,0.8)" : "rgba(148,163,184,0.3)") };
+        });
+        tvSubsArea.applyOptions({
+          lineColor: isDown ? "#ef4444" : "#22c55e",
+          topColor: isDown ? "rgba(239,68,68,0.24)" : "rgba(34,197,94,0.24)",
+          bottomColor: "rgba(11,12,15,0)",
+        });
+        tvSubsChart.timeScale().applyOptions({ timeVisible: true });
+        tvSubsArea.setData(dedup);
+        tvSubsHist.setData(hData);
+        tvSubsChart.timeScale().fitContent();
+        document.getElementById("tvLivePrice").textContent = Math.round(dedup[dedup.length-1].value).toLocaleString("en-US");
+        document.getElementById("tvLivePrice").style.color = isDown ? "#ef4444" : "#22c55e";
+        document.getElementById("tvLiveDelta").textContent = `Intradía: ${net>=0?"+":""}${Math.round(net).toLocaleString("en-US")}`;
+        document.getElementById("tvLiveDelta").style.color = isDown ? "#ef4444" : "#22c55e";
+        document.getElementById("tvOhlc").textContent = `${dedup.length} ticks en vivo (socialcounts.org)`;
+      }
+    }
+  }
+  if (_ensureTvLikesChart()) {
+    const lh = (subs.history || []).filter(p => p && p.t && p.likes != null);
+    const lDedup = [];
+    let lt = 0;
+    for (const p of lh) {
+      const ts = Math.floor(Number(p.t));
+      if (ts > lt) { lDedup.push({ time: ts, value: Number(p.likes) }); lt = ts; }
+    }
+    if (lDedup.length >= 2) {
+      tvLikesArea.setData(lDedup);
+      tvLikesChart.timeScale().fitContent();
+    }
+  }
 }
-
-(function bindTvHover() {
-  const attach = () => {
-    const cv = document.getElementById("subsChartCanvas");
-    if (!cv || cv._bound) return;
-    cv._bound = true;
-    const move = e => {
-      if (!tvLastPts.length) return;
-      const rect = cv.getBoundingClientRect();
-      const cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
-      const plotW = Math.max(10, rect.width - 82);
-      const frac = Math.max(0, Math.min(1, (cx - 8) / plotW));
-      tvHoverIdx = Math.round(frac * (tvLastPts.length - 1));
-      drawTradingCanvas("subsChartCanvas", "subsTip", filterTvPoints((tvLastSubs||{}).history, "count"), tvMode, true);
-    };
-    const leave = () => {
-      tvHoverIdx = -1;
-      drawTradingCanvas("subsChartCanvas", "subsTip", filterTvPoints((tvLastSubs||{}).history, "count"), tvMode, true);
-    };
-    cv.addEventListener("mousemove", move);
-    cv.addEventListener("touchmove", move, { passive: true });
-    cv.addEventListener("mouseleave", leave);
-    cv.addEventListener("touchend", leave);
-  };
-  document.addEventListener("DOMContentLoaded", attach);
-  setTimeout(attach, 300);
-  window.addEventListener("resize", () => { if (tvLastSubs) drawTradingSubs(tvLastSubs); });
-})();
 
 function render(d) {
   lastData = d;
@@ -4130,10 +4115,21 @@ function render(d) {
   document.getElementById("bigGauge").innerHTML = renderSubsGauge(subs, false);
   drawTradingSubs(subs);
   const gSpan = subs.delta_24h_span_hours != null ? Number(subs.delta_24h_span_hours) : null;
-  document.getElementById("gaugeSpanLabel").textContent = gSpan == null ? "Sesión actual" : (gSpan >= 23 ? "Ventana 24h completa" : `Acumulado ${gSpan >= 1 ? gSpan.toFixed(1) + "h" : Math.max(1, Math.round(gSpan * 60)) + "m"}`);
-  document.getElementById("gaugeFoot").textContent = subs.max_24h != null
-    ? `Pico 24h: ${Number(subs.max_24h).toLocaleString("en-US")} · Mín: ${Number(subs.min_24h).toLocaleString("en-US")} · Desde pico: ${subs.lost_from_peak_24h >= 0 ? "+" : ""}${Number(subs.lost_from_peak_24h).toLocaleString("en-US")}`
-    : "Acumulando histórico en Supabase...";
+  document.getElementById("gaugeSpanLabel").textContent = subs.daily_24h_label ? `Oficial ${subs.daily_24h_label}` : (gSpan == null ? "Sesión actual" : (gSpan >= 23 ? "Ventana 24h" : `Acumulado ${gSpan.toFixed(1)}h`));
+  const d1Txt = subs.day1_delta != null ? `Desde Día 1: ${subs.day1_delta >= 0 ? "+" : ""}${Number(subs.day1_delta).toLocaleString("en-US")}` : "";
+  const idTxt = subs.intraday_delta != null ? `Intradía vivo: ${subs.intraday_delta >= 0 ? "+" : ""}${Number(subs.intraday_delta).toLocaleString("en-US")}` : "";
+  document.getElementById("gaugeFoot").textContent = [d1Txt, idTxt].filter(Boolean).join(" · ") || "Cargando histórico...";
+  const dRows = [...(subs.daily_history || [])].reverse();
+  const dsEl = document.getElementById("dailySubsRows");
+  if (dsEl) {
+    dsEl.innerHTML = dRows.length
+      ? dRows.map(r => {
+          const dc = r.delta > 0 ? "var(--ok)" : (r.delta < 0 ? "var(--bad)" : "var(--muted)");
+          const lbl = r.day_num ? `Día ${r.day_num} · ${r.date}` : `Pre · ${r.date}`;
+          return `<div class="day-row" style="grid-template-columns:138px 82px 98px minmax(0,1fr) 62px"><span>${esc(lbl)}</span><span class="r" style="color:${dc};font-weight:600">${r.delta>=0?"+":""}${Number(r.delta).toLocaleString("en-US")}</span><span class="r"><b>${Number(r.subscribers).toLocaleString("en-US")}</b></span><span>${Number(r.views||0).toLocaleString("en-US")}</span><span class="r day-hide-m" style="color:var(--muted)">${r.videos||"—"}</span></div>`;
+        }).join("")
+      : `<div class="empty" style="padding:12px 0">Cargando historial oficial desde el Día 1...</div>`;
+  }
   const days = d.daily_summary || [];
   document.getElementById("dailyList").innerHTML = days.length
     ? days.map(dy => `<div class="day-row"><span>${esc(dy.date)}</span><span class="r">${dy.count}</span><span class="r"><b>${money(dy.usd)}</b></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(dy.leader)}</span><span class="r day-hide-m" style="color:var(--muted)">${money(dy.leader_usd)}</span></div>`).join("")

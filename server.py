@@ -2146,6 +2146,10 @@ def _compute_subs_snapshot():
         m_start = SUBS_STATE["marathon_start"]
         delta_1h = None
         delta_24h = None
+        delta_24h_span_hours = None
+        max_24h = None
+        min_24h = None
+        lost_from_peak_24h = None
         subs_per_hour = None
         likes_delta_1h = None
         likes_per_hour = None
@@ -2164,8 +2168,13 @@ def _compute_subs_snapshot():
                         likes_delta_1h = dl_val
                     likes_per_hour = int(round(dl_val / dt_h))
             h24 = [p for p in hist if p["t"] >= now_ep - 86400]
-            if h24 and (now_ep - h24[0]["t"]) >= 300:
+            if h24:
+                counts_24 = [p["count"] for p in h24] + [cur]
+                max_24h = max(counts_24)
+                min_24h = min(counts_24)
+                lost_from_peak_24h = cur - max_24h
                 delta_24h = cur - h24[0]["count"]
+                delta_24h_span_hours = round(max(now_ep - h24[0]["t"], 0.0) / 3600.0, 2)
 
         marathon_hours = None
         marathon_day = None
@@ -2193,6 +2202,10 @@ def _compute_subs_snapshot():
             "delta": SUBS_STATE["delta"],
             "delta_1h": delta_1h,
             "delta_24h": delta_24h,
+            "delta_24h_span_hours": delta_24h_span_hours,
+            "max_24h": max_24h,
+            "min_24h": min_24h,
+            "lost_from_peak_24h": lost_from_peak_24h,
             "subs_per_hour": subs_per_hour,
             "next_milestone": next_milestone,
             "milestone_eta_hours": eta_hours,
@@ -2932,8 +2945,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <button class="sum-cell sum-click" id="subsCell" type="button" onclick="setView('audience')">
       <span class="sum-label">Suscriptores canal (vivo)</span>
-      <div class="sum-val sm" id="subsVal">—</div>
-      <span class="sum-sub" id="subsSub">Consultando...</span>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <div style="min-width:0">
+          <div class="sum-val sm" id="subsVal">—</div>
+          <span class="sum-sub" id="subsSub">Consultando...</span>
+        </div>
+        <div id="miniGauge" style="width:68px;flex-shrink:0" aria-label="Aguja pérdida 24h"></div>
+      </div>
     </button>
     <button class="sum-cell sum-click" type="button" onclick="setView('insults')">
       <span class="sum-label">Insultos a Alofoke</span>
@@ -3010,13 +3028,16 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi4-cell"><div class="sum-label">Maratón 24/7 &amp; Uptime</div><div class="sum-val sm" id="audUptime">—</div><div class="sum-sub" id="audMarathon">—</div></div>
     </div>
 
-    <div class="an-grid">
+    <div class="an-grid" style="grid-template-columns:minmax(0,0.85fr) minmax(0,1.15fr)">
+      <div class="an-block" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center">
+        <div class="an-title" style="width:100%">AGUJA DE SUSCRIPTORES (24H) <span id="gaugeSpanLabel">Pérdida vs ganancia</span></div>
+        <div id="bigGauge" style="width:100%;max-width:340px"></div>
+        <div id="gaugeFoot" style="font-family:var(--font-mono);font-size:11px;color:var(--muted);margin-top:4px">—</div>
+      </div>
       <div class="an-block">
         <div class="an-title">HISTORIAL DE SUSCRIPTORES (24H) <span id="subsChartMeta">Persistido en Supabase</span></div>
         <div id="subsChart"></div>
-      </div>
-      <div class="an-block">
-        <div class="an-title">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">YouTube live</span></div>
+        <div class="an-title" style="margin-top:14px">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">YouTube live</span></div>
         <div id="likesChart"></div>
       </div>
     </div>
@@ -3227,6 +3248,67 @@ function renderHourlyChart(series) {
     <line x1="0" y1="${padT + innerH/2}" x2="${w}" y2="${padT + innerH/2}" stroke="#1b1b1f" stroke-width="1"/>
     <line x1="0" y1="${padT + innerH}" x2="${w}" y2="${padT + innerH}" stroke="#252529" stroke-width="1"/>
     ${bars}
+  </svg>`;
+}
+
+function gaugeScaleFor(val) {
+  const a = Math.abs(Number(val || 0));
+  for (const cap of [2000, 5000, 10000, 25000, 50000, 100000, 250000]) {
+    if (a <= cap * 0.92) return cap;
+  }
+  return Math.max(500000, Math.ceil(a / 100000) * 100000);
+}
+
+function fmtShortK(n) {
+  const a = Math.abs(n);
+  const s = n < 0 ? "-" : (n > 0 ? "+" : "");
+  return a >= 1000 ? `${s}${(a / 1000).toFixed(a % 1000 === 0 ? 0 : 1)}k` : `${s}${a}`;
+}
+
+function renderSubsGauge(subs, compact) {
+  const raw = subs && subs.delta_24h != null ? Number(subs.delta_24h) : Number((subs && subs.delta) || 0);
+  const maxAbs = gaugeScaleFor(raw);
+  const clamped = Math.max(-maxAbs, Math.min(maxAbs, raw));
+  // Angle in degrees: -90 (full left = loss) .. 0 (center) .. +90 (full right = gain)
+  const angle = (clamped / maxAbs) * 90;
+  const color = raw < 0 ? "#e10600" : (raw > 0 ? "#4ade80" : "#8a8a93");
+  const spanH = subs && subs.delta_24h_span_hours != null ? Number(subs.delta_24h_span_hours) : null;
+  const spanTxt = spanH == null ? "sesión" : (spanH >= 23 ? "24h" : (spanH >= 1 ? `${spanH.toFixed(1)}h` : `${Math.max(1, Math.round(spanH * 60))}m`));
+
+  if (compact) {
+    return `<svg viewBox="0 0 100 62" width="68" height="42" role="img" aria-label="Aguja ${raw}">
+      <path d="M 10 52 A 40 40 0 0 1 50 12" fill="none" stroke="#e10600" stroke-width="7" stroke-linecap="butt" opacity="0.85"/>
+      <path d="M 50 12 A 40 40 0 0 1 90 52" fill="none" stroke="#4ade80" stroke-width="7" stroke-linecap="butt" opacity="0.72"/>
+      <g transform="rotate(${angle.toFixed(1)} 50 52)" style="transition:transform 0.7s cubic-bezier(0.22,1,0.36,1)">
+        <line x1="50" y1="52" x2="50" y2="17" stroke="#f3f3f1" stroke-width="2.6" stroke-linecap="round"/>
+      </g>
+      <circle cx="50" cy="52" r="4.5" fill="${color}" stroke="#080809" stroke-width="1.5"/>
+      <text x="50" y="61" text-anchor="middle" fill="${color}" font-family="IBM Plex Mono" font-size="8.5" font-weight="600">${raw>0?"+":""}${raw.toLocaleString("en-US")}</text>
+    </svg>`;
+  }
+
+  const ticks = [-1, -0.5, 0, 0.5, 1].map(f => {
+    const a = (f * 90 - 90) * Math.PI / 180;
+    const x1 = 150 + Math.cos(a) * 102, y1 = 148 + Math.sin(a) * 102;
+    const x2 = 150 + Math.cos(a) * 116, y2 = 148 + Math.sin(a) * 116;
+    const lx = 150 + Math.cos(a) * 84, ly = 148 + Math.sin(a) * 84;
+    return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#52525b" stroke-width="2"/>`
+      + `<text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="10">${fmtShortK(Math.round(f * maxAbs))}</text>`;
+  }).join("");
+
+  const label = raw < 0 ? "SUSCRIPTORES PERDIDOS" : (raw > 0 ? "SUSCRIPTORES GANADOS" : "SIN CAMBIO NETO");
+  return `<svg viewBox="0 0 300 198" width="100%" role="img" aria-label="Aguja de cambio de suscriptores">
+    <path d="M 38 148 A 112 112 0 0 1 150 36" fill="none" stroke="#3a1212" stroke-width="18"/>
+    <path d="M 38 148 A 112 112 0 0 1 150 36" fill="none" stroke="#e10600" stroke-width="12" opacity="0.9"/>
+    <path d="M 150 36 A 112 112 0 0 1 262 148" fill="none" stroke="#122b1b" stroke-width="18"/>
+    <path d="M 150 36 A 112 112 0 0 1 262 148" fill="none" stroke="#4ade80" stroke-width="12" opacity="0.82"/>
+    ${ticks}
+    <g transform="rotate(${angle.toFixed(1)} 150 148)" style="transition:transform 0.8s cubic-bezier(0.22,1,0.36,1)">
+      <polygon points="146,148 154,148 150,42" fill="#f3f3f1"/>
+    </g>
+    <circle cx="150" cy="148" r="11" fill="${color}" stroke="#0c0c0d" stroke-width="3"/>
+    <text x="150" y="182" text-anchor="middle" fill="${color}" font-family="Barlow Condensed" font-weight="800" font-size="34">${raw > 0 ? "+" : ""}${raw.toLocaleString("en-US")}</text>
+    <text x="150" y="196" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9.5" letter-spacing="1">${label} · ${spanTxt.toUpperCase()}</text>
   </svg>`;
 }
 
@@ -3465,6 +3547,13 @@ function render(d) {
     : `${up.gap_count_24h||0} corte(s) >60s en 24h`;
   document.getElementById("subsChart").innerHTML = renderLineChart(subs.history, "count", "#e10600", "Acumulando muestras de suscriptores (c/25s)...");
   document.getElementById("likesChart").innerHTML = renderLineChart(subs.history, "likes", "#d4d4d8", "Acumulando muestras de likes del directo...");
+  document.getElementById("miniGauge").innerHTML = renderSubsGauge(subs, true);
+  document.getElementById("bigGauge").innerHTML = renderSubsGauge(subs, false);
+  const gSpan = subs.delta_24h_span_hours != null ? Number(subs.delta_24h_span_hours) : null;
+  document.getElementById("gaugeSpanLabel").textContent = gSpan == null ? "Sesión actual" : (gSpan >= 23 ? "Ventana 24h completa" : `Acumulado ${gSpan >= 1 ? gSpan.toFixed(1) + "h" : Math.max(1, Math.round(gSpan * 60)) + "m"}`);
+  document.getElementById("gaugeFoot").textContent = subs.max_24h != null
+    ? `Pico 24h: ${Number(subs.max_24h).toLocaleString("en-US")} · Mín: ${Number(subs.min_24h).toLocaleString("en-US")} · Desde pico: ${subs.lost_from_peak_24h >= 0 ? "+" : ""}${Number(subs.lost_from_peak_24h).toLocaleString("en-US")}`
+    : "Acumulando histórico en Supabase...";
   const days = d.daily_summary || [];
   document.getElementById("dailyList").innerHTML = days.length
     ? days.map(dy => `<div class="day-row"><span>${esc(dy.date)}</span><span class="r">${dy.count}</span><span class="r"><b>${money(dy.usd)}</b></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(dy.leader)}</span><span class="r day-hide-m" style="color:var(--muted)">${money(dy.leader_usd)}</span></div>`).join("")
@@ -3708,13 +3797,18 @@ function updateSubsUI(subs) {
   const subsSub = document.getElementById("subsSub");
   if (subs.count) {
     subsEl.textContent = Number(subs.count).toLocaleString("en-US");
-    const dl = subs.delta_1h != null ? Number(subs.delta_1h) : Number(subs.delta || 0);
-    const dlLbl = subs.delta_1h != null ? "1h" : "sesión";
+    const dl = subs.delta_24h != null ? Number(subs.delta_24h) : Number(subs.delta || 0);
+    const sp = subs.delta_24h_span_hours != null ? Number(subs.delta_24h_span_hours) : null;
+    const dlLbl = sp == null ? "sesión" : (sp >= 23 ? "24h" : (sp >= 1 ? `${sp.toFixed(1)}h` : `${Math.max(1, Math.round(sp * 60))}m`));
     const dlTxt = dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0");
     const dlColor = dl > 0 ? "var(--ok)" : (dl < 0 ? "var(--bad)" : "var(--muted)");
     const apiTxt = subs.api_count ? `API ${(subs.api_count / 1e6).toFixed(2)}M` : "";
-    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> (${dlLbl}) · ${esc(apiTxt)} ${subs.is_estimate?"est.":"ofic."}`;
+    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> (${dlLbl}) · ${esc(apiTxt)}`;
   }
+  const mg = document.getElementById("miniGauge");
+  if (mg) mg.innerHTML = renderSubsGauge(subs, true);
+  const bg = document.getElementById("bigGauge");
+  if (bg) bg.innerHTML = renderSubsGauge(subs, false);
 }
 
 async function refresh() {

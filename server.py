@@ -1,5 +1,7 @@
+import collections
 import csv
 import datetime
+import difflib
 import http.server
 import io
 import json
@@ -13,6 +15,7 @@ import urllib.parse
 import urllib.request
 
 CHANNEL_LIVE_URL = os.environ.get("YT_LIVE_URL", "https://www.youtube.com/@Alofokeradioshow/live")
+CHANNEL_ID = os.environ.get("YT_CHANNEL_ID", "UCvDvBAOuJIHKWK59duvM0JQ")
 FALLBACK_VIDEO_ID = os.environ.get("YT_VIDEO_ID", "Dxi1CRQMQZo")
 OFFICIAL_TABLAS_URL = os.environ.get("OFFICIAL_TABLAS_URL", "https://miraquienva.com/tablas/")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -38,67 +41,67 @@ HEADERS = {
 PARTICIPANTS = [
     (
         "Edward Cruz",
-        ["edward", "eduard", "edwar", "eduar", "eduwar", "edwardcruz", "eduardcruz", "edwardmusic", "chucky33"],
-        ["teamedward", "teameduard", "teamedwar", "teameduar", "teameduwar", "teamchucky", "teamedwardmusic", "edwardcruz", "edwardmusic"],
+        ["edward", "eduard", "edwar", "eduar", "eduwar", "edwards", "eduards", "edwardcruz", "eduardcruz", "edwardmusic", "chucky33", "chucky", "chuki", "chuky", "team sal", "team salt"],
+        ["teamedward", "teameduard", "teamedwar", "teameduar", "teameduwar", "teamedwards", "teamchucky", "teamchuki", "teamedwardmusic", "edwardcruz", "edwardmusic", "teamsal", "teamsalt"],
     ),
     (
         "Pouzi",
-        ["pouzi", "pouzii", "pousi", "pou", "pouziiuwu"],
+        ["pouzi", "pouzii", "pousi", "pousii", "pouzy", "pou", "pouziiuwu"],
         ["teampou", "teampouzi", "teampouzii", "teampousi", "teampouziiuwu", "pouzii", "pouzi"],
     ),
     (
         "Bororo",
-        ["bororo", "eltalbororo"],
+        ["bororo", "bororos", "eltalbororo"],
         ["teambororo", "teameltalbororo", "veloahibororo"],
     ),
     (
         "Valu Valcarcel",
-        ["valu", "vanessa", "valcarcel", "valucita", "leopardo", "leopardos"],
+        ["valu", "vanessa", "valcarcel", "valucita", "valucarcel", "vanessavalcarcel", "valuvalcarcel", "leopardo", "leopardos"],
         ["teamleopardo", "teamleopardos", "teamvalu", "teamvanessa", "teamvalcarcel", "valuvalcarcel"],
     ),
     (
         "Placi",
-        ["placi", "plasi", "placioficial"],
-        ["teamplaci", "teamplasi", "teamplacioficial", "placioficial"],
+        ["placi", "plasi", "placy", "placioficial"],
+        ["teamplaci", "teamplasi", "teamplacy", "teamplacioficial", "placioficial"],
     ),
     (
         "Davis Flow",
-        ["davis", "davisflow", "leones"],
-        ["teamdavisflow", "teamdavis", "teamleon", "teamleones", "davisflow", "eldavisflow"],
+        ["davis", "davids", "daivis", "deivis", "dayvis", "dabis", "davisflow", "davidsflow", "daivisflow", "deivisflow", "dayvisflow", "dabisflow", "davidflow", "david flow", "eldavisflow", "leones"],
+        ["teamdavisflow", "teamdavidsflow", "teamdaivisflow", "teamdeivisflow", "teamdayvisflow", "teamdavidflow", "teamdavis", "teamdavids", "teamdaivis", "teamdeivis", "teamdayvis", "teamleon", "teamleones", "davisflow", "davidsflow", "daivisflow", "deivisflow", "eldavisflow"],
     ),
     (
         "Kerry Kambell",
-        ["kerry", "kambell"],
+        ["kerry", "keri", "kambell", "kampbell", "campbell", "kerrykambell", "kerrycampbell"],
         ["teamkerry", "teamkambell", "kerrykambell"],
     ),
     (
         "Hector Poncelas",
-        ["hector", "poncelas", "hponcelas"],
+        ["hector", "poncelas", "poncela", "hponcelas", "hectorponcelas"],
         ["teamponcelas", "teamhector", "hectorponcelas", "hponcelas"],
     ),
     (
         "Alondra Carvajal",
-        ["alondra", "londy"],
-        ["teamlondy", "teamalondra", "alondracarvajal"],
+        ["alondra", "londy", "londi", "carvajal", "alondracarvajal"],
+        ["teamlondy", "teamlondi", "teamalondra", "alondracarvajal"],
     ),
     (
         "Andrea Valdiri",
-        ["valdiri", "valdiris", "valdi", "andrea"],
+        ["valdiri", "valdiris", "valdi", "andrea", "andreavaldiri", "lavaldiri"],
         ["teamvaldiri", "teamvaldiris", "teamvaldi", "teamandrea", "andreavaldiri"],
     ),
     (
         "Nesi PR",
-        ["nesi", "nesipr"],
+        ["nesi", "nesipr", "nessy", "nessi"],
         ["teamnesi", "teamnesipr", "nesipr"],
     ),
     (
         "Genesis Escorihuela",
-        ["genesis", "gennesis", "gennesise", "escorihuela"],
+        ["genesis", "gennesis", "gennesise", "escorihuela", "genesisescorihuela"],
         ["teamgennesise", "teamgennesis", "teamgenesis", "teamescorihuela", "genesisescorihuela"],
     ),
     (
         "Serpiente Venenosa",
-        ["serpiente", "venenosa"],
+        ["serpiente", "venenosa", "serpientevenenosa"],
         ["teamserpiente", "teamvenenosa", "serpientevenenosa"],
     ),
     (
@@ -108,28 +111,28 @@ PARTICIPANTS = [
     ),
     (
         "Manuel Conet",
-        ["manuel", "conet"],
+        ["manuel", "conet", "conett", "manuelconet"],
         ["teamconet", "teammanuel", "manuelconet"],
     ),
     (
         "Carlos Montesquieu",
-        ["montesquieu", "carlos", "saltamontes"],
-        ["teamsaltamontes", "teamsalt", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
+        ["montesquieu", "montesquie", "montesquiu", "carlos", "saltamontes", "saltamonte", "elsaltamontes"],
+        ["teamsaltamontes", "teamsaltamonte", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
     ),
     # Eliminated / outside (10)
     (
         "Supremo",
-        ["supremo", "pinguinos", "pinguino", "principedehonduras"],
+        ["supremo", "suprem", "pinguinos", "pinguino", "principedehonduras"],
         ["teamsupremo", "teampinguinos", "teampinguino", "lospinguinos"],
     ),
     (
         "Elsa Oseguera",
-        ["elsa", "oseguera", "elsaoseguera"],
+        ["elsa", "oseguera", "osegera", "elsaoseguera"],
         ["teamelsa", "teamoseguera", "teamelsaoseguera", "elsaoseguera"],
     ),
     (
         "Rony Alca",
-        ["rony", "ronny", "alca", "ronyalca", "ronnyalca"],
+        ["rony", "ronny", "ronie", "alca", "ronyalca", "ronnyalca"],
         ["teamrony", "teamronny", "teamalca", "teamronyalca", "teamronnyalca"],
     ),
     (
@@ -139,7 +142,7 @@ PARTICIPANTS = [
     ),
     (
         "Monchy Cadena",
-        ["monchy", "monchi", "cadena", "monchycadena"],
+        ["monchy", "monchi", "monchis", "cadena", "monchycadena"],
         ["teammonchy", "teammonchi", "teamcadena", "monchycadena"],
     ),
     (
@@ -155,12 +158,12 @@ PARTICIPANTS = [
     (
         "Kimberlyn Navarro",
         ["kimberlyn", "kimberly", "kimberli", "navarro"],
-        ["teamkimberlyn", "teamkimberly", "teamkimberli", "teamnavarro"],
+        ["teamkimberlyn", "teamkimberly", "teamkimberli", "teamnavarro", "teamkim"],
     ),
     (
         "Las Ocurrencias de Victor",
         ["ocurrenciasdevictor", "baujour", "victorbaujour", "victor"],
-        ["teamvictor", "teamvictorbaujour", "lasocurrenciasdevictor"],
+        ["teamvictor", "teambaujour", "teamvictorbaujour", "lasocurrenciasdevictor", "teamnariz"],
     ),
     (
         "Las Mellas 3030",
@@ -168,6 +171,18 @@ PARTICIPANTS = [
         ["teammellas", "teamlasmellas", "teammellas3030", "lasmellas3030"],
     ),
 ]
+
+# Unambiguous team emojis verified from live Super Chats
+PARTICIPANT_EMOJIS = [
+    ("Edward Cruz", ("🧂", ":salt:")),
+]
+
+# Long-word fuzzy dictionary (length >= 7 only to prevent short-word false positives)
+FUZZY_TARGETS = []
+for _pname, _wkws, _ in PARTICIPANTS:
+    for _kw in _wkws:
+        if " " not in _kw and len(_kw) >= 7:
+            FUZZY_TARGETS.append((_kw, _pname))
 
 ELIMINATED_NAMES = {
     "Supremo", "Elsa Oseguera", "Rony Alca", "Salma Flores", "Monchy Cadena",
@@ -227,14 +242,57 @@ ALOFOKE_INSULT_RES = [(lbl, re.compile(pat)) for lbl, pat in ALOFOKE_INSULT_PATT
 FX_LOCK = threading.Lock()
 FX_STATE = {
     "rates": {
-        "USD": 1.0, "EUR": 0.936057, "BRL": 5.676671, "GBP": 0.782327,
-        "DOP": 61.462936, "MXN": 20.096388, "COP": 3458.921718,
-        "CAD": 1.43, "ARS": 1020.0, "CLP": 990.0, "PEN": 3.73,
+        "USD": 1.0, "EUR": 0.936, "BRL": 5.68, "GBP": 0.782,
+        "DOP": 61.46, "MXN": 20.10, "COP": 3459.0,
+        "CAD": 1.43, "ARS": 1623.0, "CLP": 990.0, "PEN": 3.73,
+        "AED": 3.6725, "SAR": 3.75, "QAR": 3.64, "CHF": 0.88,
+        "GTQ": 7.67, "HNL": 26.92, "CRC": 442.94, "PYG": 6256.40,
+        "UYU": 41.79, "BOB": 6.91, "NIO": 36.8, "PAB": 1.0,
+        "AUD": 1.56, "NZD": 1.72, "JPY": 155.0, "KRW": 1440.0,
+        "HKD": 7.78, "SGD": 1.35, "TWD": 32.5, "TRY": 35.0,
+        "PLN": 4.05, "SEK": 10.9, "NOK": 11.2, "DKK": 6.98,
+        "ILS": 3.65, "INR": 84.8, "PHP": 58.5, "ZAR": 18.2,
     },
     "source": "static-fallback",
     "updated_at": None,
     "last_fetch_ts": 0.0,
 }
+
+SUBS_LOCK = threading.Lock()
+SUBS_STATE = {
+    "channel_id": CHANNEL_ID,
+    "count": None,
+    "api_count": None,
+    "start_count": None,
+    "delta": 0,
+    "views": None,
+    "videos": None,
+    "source": None,
+    "is_estimate": True,
+    "updated_at": None,
+    "error": None,
+    "history": [],  # list of {"t": epoch, "count": int}
+}
+
+
+class BoundedSeenSet:
+    """Memory-bounded FIFO deduplication set (never clears all items at once)."""
+    def __init__(self, maxlen=30000):
+        self._set = set()
+        self._dq = collections.deque()
+        self._maxlen = maxlen
+
+    def __contains__(self, key):
+        return key in self._set
+
+    def add(self, key):
+        if key in self._set:
+            return
+        self._set.add(key)
+        self._dq.append(key)
+        while len(self._dq) > self._maxlen:
+            old = self._dq.popleft()
+            self._set.discard(old)
 
 OFFICIAL_LOCK = threading.Lock()
 OFFICIAL_STATE = {
@@ -259,8 +317,14 @@ STATE = {
     "stream_history": [],
     "superchats": [],
     "seen_ids": set(),
-    "seen_chat_ids": set(),
-    "seen_member_ids": set(),
+    "seen_chat_ids": BoundedSeenSet(30000),
+    "seen_member_ids": BoundedSeenSet(10000),
+    "seen_gift_ids": BoundedSeenSet(15000),
+    "chat_mode": "—",
+    "ticker_superchats": 0,
+    "gifts_total": 0,
+    "gifts_by_type": {},
+    "gifts_recent": [],
     "alofoke_insults_chat": 0,
     "alofoke_insults_sc": 0,
     "alofoke_insults_recent": [],
@@ -309,34 +373,74 @@ def http_post_json(url, payload, extra_headers=None):
 def parse_amount(amount_str):
     if not amount_str:
         return 0.0, "UNK"
-    s = amount_str.strip()
+    s = amount_str.replace("\xa0", " ").replace("\u202f", " ").strip()
     up = s.upper()
-    if "DOP" in up or "RD$" in up:
+    if "DOP" in up or re.search(r"(?<![A-Z])RD\$", up):
         currency = "DOP"
-    elif "MX$" in up or "MXN" in up:
+    elif "MXN" in up or re.search(r"(?<![A-Z])MX\$", up):
         currency = "MXN"
-    elif "CA$" in up or "CAD" in up:
+    elif "CAD" in up or re.search(r"(?<![A-Z])CA\$", up):
         currency = "CAD"
-    elif "COL$" in up or "COP" in up:
+    elif "AUD" in up or re.search(r"(?<![A-Z])AU?\$", up):
+        currency = "AUD"
+    elif "NZD" in up or re.search(r"(?<![A-Z])NZ\$", up):
+        currency = "NZD"
+    elif "HKD" in up or re.search(r"(?<![A-Z])HK\$", up):
+        currency = "HKD"
+    elif "TWD" in up or re.search(r"(?<![A-Z])NT\$", up):
+        currency = "TWD"
+    elif "SGD" in up or re.search(r"(?<![A-Z])SG?\$", up):
+        currency = "SGD"
+    elif "COP" in up or re.search(r"(?<![A-Z])COL?\$", up):
         currency = "COP"
-    elif "AR$" in up or "ARS" in up:
+    elif "ARS" in up or re.search(r"(?<![A-Z])AR\$", up):
         currency = "ARS"
-    elif "CL$" in up or "CLP" in up:
+    elif "CLP" in up or re.search(r"(?<![A-Z])CL\$", up):
         currency = "CLP"
+    elif "BRL" in up or re.search(r"(?<![A-Z])R\$", up):
+        currency = "BRL"
+    elif "UYU" in up or "$U" in up or re.search(r"(?<![A-Z])U\$", up):
+        currency = "UYU"
+    elif "NIO" in up or re.search(r"(?<![A-Z])C\$", up):
+        currency = "NIO"
+    elif "S/" in up or "PEN" in up:
+        currency = "PEN"
+    elif "B/." in up or "PAB" in up:
+        currency = "PAB"
+    elif "BS." in up or "BOB" in up:
+        currency = "BOB"
+    elif "CRC" in up or "₡" in s:
+        currency = "CRC"
+    elif "PYG" in up or "₲" in s:
+        currency = "PYG"
+    elif "GTQ" in up or re.match(r"^Q[\s.]*\d", up):
+        currency = "GTQ"
+    elif "HNL" in up or re.match(r"^L[\s.]*\d", up):
+        currency = "HNL"
     elif "EUR" in up or "€" in s:
         currency = "EUR"
     elif "GBP" in up or "£" in s:
         currency = "GBP"
-    elif "BRL" in up or "R$" in up:
-        currency = "BRL"
-    elif "PEN" in up or "S/" in up:
-        currency = "PEN"
-    elif "GTQ" in up or "HNL" in up or "CRC" in up:
-        currency = up[:3]
-    elif "US$" in up or "USD" in up or "$" in s:
+    elif "CNY" in up or "CN¥" in up or "CN￥" in up:
+        currency = "CNY"
+    elif "JPY" in up or "¥" in s or "￥" in s:
+        currency = "JPY"
+    elif "KRW" in up or "₩" in s:
+        currency = "KRW"
+    elif "INR" in up or "₹" in s:
+        currency = "INR"
+    elif "PHP" in up or "₱" in s:
+        currency = "PHP"
+    elif "ILS" in up or "₪" in s:
+        currency = "ILS"
+    elif "TRY" in up or "₺" in s:
+        currency = "TRY"
+    elif "VND" in up or "₫" in s:
+        currency = "VND"
+    elif "USD" in up or re.search(r"(?<![A-Z])US\$", up) or "$" in s:
         currency = "USD"
     else:
-        m = re.match(r"([A-Z]{3})", up)
+        m = re.match(r"([A-Z]{3})(?:[\s\d]|$)", up)
         currency = m.group(1) if m else "OTHER"
 
     num_match = re.search(r"\d[\d.,]*", s)
@@ -350,10 +454,18 @@ def parse_amount(amount_str):
             num_str = num_str.replace(",", "")
     elif "," in num_str:
         parts = num_str.split(",")
-        if len(parts[-1]) == 2:
+        if len(parts) == 2 and len(parts[-1]) in (1, 2):
+            num_str = num_str.replace(",", ".")
+        elif len(parts) == 2 and len(parts[-1]) == 3 and currency in ("KWD", "BHD", "OMR", "JOD", "TND"):
             num_str = num_str.replace(",", ".")
         else:
             num_str = num_str.replace(",", "")
+    elif "." in num_str:
+        parts = num_str.split(".")
+        if len(parts) > 2:
+            num_str = num_str.replace(".", "")
+        elif len(parts) == 2 and len(parts[-1]) == 3 and currency not in ("KWD", "BHD", "OMR", "JOD", "TND"):
+            num_str = num_str.replace(".", "")
     try:
         val = float(num_str)
     except ValueError:
@@ -500,86 +612,137 @@ def refresh_official_cut(force=False):
 
 
 def classify_participant(message):
-    if not message or not re.search(r"[a-zA-Z0-9]", message):
+    if not message:
         return "Sin asignar", "vacio"
 
+    has_alnum = bool(re.search(r"[a-zA-Z0-9]", message))
     low = strip_accents(message.lower())
     spaced = re.sub(r"[^a-z0-9]+", " ", low)
-    compact = re.sub(r"[^a-z0-9]", "", low)
+    # Extract exact hashtags (boundary-safe, prevents #teamsal stealing #teamsalma / #teamsaltamontes)
+    hashtags = {re.sub(r"[^a-z0-9]", "", h) for h in re.findall(r"#([a-z0-9_]+)", low)}
 
-    # Pass 1a: Explicit #Team<name> or "team <name>"
-    team_hits = []
-    for name, word_kws, tag_kws in PARTICIPANTS:
-        earliest = 10**9
-        for kw in word_kws:
-            m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw) + r"(?![a-z0-9])", spaced)
-            if m and m.start() < earliest:
-                earliest = m.start()
-        for tk in tag_kws:
-            if tk.startswith("team"):
-                rest = tk[4:]
-                m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(rest) + r"(?![a-z0-9])", spaced)
+    if has_alnum:
+        # Pass 1a: Explicit #Team<name> or "team <name>" (strict token boundaries)
+        team_hits = []
+        for name, word_kws, tag_kws in PARTICIPANTS:
+            earliest = 10**9
+            for kw in word_kws:
+                kw_core = kw[4:].strip() if kw.startswith("team ") else kw
+                if not kw_core:
+                    continue
+                m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw_core) + r"(?![a-z0-9])", spaced)
                 if m and m.start() < earliest:
                     earliest = m.start()
-                elif len(tk) >= 7 and tk in compact:
-                    pos = compact.find(tk)
-                    if pos < earliest:
-                        earliest = pos
-        if earliest < 10**9:
-            team_hits.append((earliest, name))
-    if team_hits:
-        team_hits.sort(key=lambda x: x[0])
-        return team_hits[0][1], "team"
+            for tk in tag_kws:
+                if tk in hashtags:
+                    pos = low.find(tk[:6])
+                    earliest = min(earliest, pos if pos >= 0 else 0)
+                if tk.startswith("team"):
+                    rest = tk[4:]
+                    if rest:
+                        m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(rest) + r"(?![a-z0-9])", spaced)
+                        if m and m.start() < earliest:
+                            earliest = m.start()
+            if earliest < 10**9:
+                team_hits.append((earliest, name))
+        if team_hits:
+            team_hits.sort(key=lambda x: x[0])
+            return team_hits[0][1], "team"
 
-    # Pass 1b: Positive support phrases
-    support_hits = []
-    for name, word_kws, _ in PARTICIPANTS:
-        earliest = 10**9
-        for kw in word_kws:
-            kw_re = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
-            pat = r"(?:(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|firme\s+con|fuerza|dale|gana|vamos\s+(?:con|arriba))\s+)" + kw_re
-            for m in re.finditer(pat, spaced):
-                ctx_before = spaced[max(0, m.start() - 28):m.start()]
-                if re.search(r"\b(?:no|nunca|ni|jamas)\b", ctx_before):
+        # Pass 1b: Positive support phrases (with tightened local negation guard)
+        support_hits = []
+        for name, word_kws, _ in PARTICIPANTS:
+            earliest = 10**9
+            for kw in word_kws:
+                if kw.startswith("team "):
                     continue
-                if m.start() < earliest:
-                    earliest = m.start()
-        if earliest < 10**9:
-            support_hits.append((earliest, name))
-    if support_hits:
-        support_hits.sort(key=lambda x: x[0])
-        return support_hits[0][1], "apoyo"
+                kw_re = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
+                pat = (
+                    r"(?:(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|te\s+apoyo|firme\s+con|"
+                    r"fuerza|dale|gana|viva|aguante|contigo|estamos\s+contigo|te\s+amamos|te\s+queremos|"
+                    r"voto\s+(?:por|para)|todo\s+por|salud(?:os|a)\s+(?:a|para)|bendiciones\s+(?:a|para)|"
+                    r"vamos\s+(?:con|arriba)|mi\s+gallo(?:\s+es)?)\s+)"
+                    + kw_re
+                )
+                for m in re.finditer(pat, spaced):
+                    ctx_before = spaced[max(0, m.start() - 18):m.start()]
+                    if re.search(r"\b(?:no|nunca|ni|jamas)\s*(?:hay|es|le|la|lo|les)?\s*$", ctx_before):
+                        continue
+                    if re.search(r"\bno\s+(?:apoy|vot|envi|crean|le\s+den)", ctx_before):
+                        continue
+                    if m.start() < earliest:
+                        earliest = m.start()
+            if earliest < 10**9:
+                support_hits.append((earliest, name))
+        if support_hits:
+            support_hits.sort(key=lambda x: x[0])
+            return support_hits[0][1], "apoyo"
 
-    # Pass 2: General mentions with negative-context filtering and multi-mention guard
-    mentioned = {}
-    negated = set()
-    for name, word_kws, _ in PARTICIPANTS:
-        positions = []
-        for kw in word_kws:
-            for m in re.finditer(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", spaced):
-                positions.append((m.start(), m.end()))
-        if not positions:
-            continue
-        is_neg_all = True
-        for st, en in positions:
-            before = spaced[max(0, st - 30):st]
-            after = spaced[en:min(len(spaced), en + 30)]
-            neg_hit = bool(
-                re.search(r"\b(?:fuera|contra|saquen\s+a|eliminen\s+a|odian?\s+a|no\s+crean\s+(?:a|en)|no\s+apoyen\s+a|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|por)\s*$", before)
-                or re.search(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b", after)
-            )
-            if not neg_hit:
-                is_neg_all = False
-        if is_neg_all:
-            negated.add(name)
-        else:
-            mentioned[name] = min(p[0] for p in positions)
+        # Pass 2: General mentions with negative-context filtering and multi-mention guard
+        mentioned = {}
+        negated = set()
+        for name, word_kws, _ in PARTICIPANTS:
+            positions = []
+            for kw in word_kws:
+                if kw.startswith("team "):
+                    continue
+                for m in re.finditer(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", spaced):
+                    positions.append((m.start(), m.end()))
+            if not positions:
+                continue
+            is_neg_all = True
+            for st, en in positions:
+                before = spaced[max(0, st - 32):st]
+                after = spaced[en:min(len(spaced), en + 32)]
+                neg_hit = bool(
+                    re.search(r"\b(?:fuera|contra|saquen\s+a|eliminen\s+a|odian?\s+a|no\s+crean\s+(?:a|en)|no\s+apoyen\s+a|no\s+voten\s+(?:por|a)|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|alejate\s+de|lejos\s+de)\s*$", before)
+                    or re.search(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b", after)
+                )
+                if not neg_hit:
+                    is_neg_all = False
+            if is_neg_all:
+                negated.add(name)
+            else:
+                mentioned[name] = min(p[0] for p in positions)
 
-    if len(mentioned) == 0:
-        return ("Sin asignar", "negativo") if negated else ("Sin asignar", "sin_nombre")
-    if len(mentioned) >= 2:
+        if len(mentioned) == 1:
+            return next(iter(mentioned.keys())), "mencion_unica"
+        if len(mentioned) >= 2:
+            return "Sin asignar", "multi_mencion"
+        if negated:
+            return "Sin asignar", "negativo"
+
+    # Pass 2b: Verified unambiguous team emojis (e.g. 🧂 / :salt: -> Edward Cruz / Team Sal)
+    emoji_hits = set()
+    low_raw = message.lower()
+    for name, tokens in PARTICIPANT_EMOJIS:
+        if any(tok in low_raw for tok in tokens):
+            emoji_hits.add(name)
+    if len(emoji_hits) == 1:
+        return next(iter(emoji_hits)), "emoji"
+
+    if not has_alnum:
+        return "Sin asignar", "vacio"
+
+    # Pass 3: Safe fuzzy matching on long tokens (len >= 7, high similarity >= 0.84)
+    tokens = [t for t in spaced.split() if len(t) >= 7]
+    fuzzy_hits = {}
+    for tok in tokens:
+        best_p, best_r = None, 0.0
+        for kw, pname in FUZZY_TARGETS:
+            if abs(len(tok) - len(kw)) > 2:
+                continue
+            r = difflib.SequenceMatcher(None, tok, kw).ratio()
+            if r >= 0.84 and r > best_r:
+                best_p, best_r = pname, r
+        if best_p:
+            fuzzy_hits[best_p] = max(fuzzy_hits.get(best_p, 0.0), best_r)
+    if len(fuzzy_hits) == 1:
+        return next(iter(fuzzy_hits.keys())), "aproximado"
+    if len(fuzzy_hits) >= 2:
         return "Sin asignar", "multi_mencion"
-    return next(iter(mentioned.keys())), "mencion_unica"
+
+    return "Sin asignar", "sin_nombre"
 
 
 def detect_alofoke_insult(message):
@@ -628,12 +791,21 @@ def supabase_load():
     if not (SUPABASE_URL and SUPABASE_KEY):
         return
     try:
-        url = f"{SUPABASE_URL}/rest/v1/superchats?select=*&order=timestamp.asc&limit=5000"
         hdrs = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
-        rows = json.loads(http_get(url, extra_headers=hdrs))
+        offset = 0
+        page_size = 1000
+        while offset < 50000:
+            url = f"{SUPABASE_URL}/rest/v1/superchats?select=*&order=timestamp.asc&limit={page_size}&offset={offset}"
+            rows = json.loads(http_get(url, extra_headers=hdrs))
+            if not isinstance(rows, list) or not rows:
+                break
+            with STATE_LOCK:
+                for item in rows:
+                    _ingest_item(item)
+            if len(rows) < page_size:
+                break
+            offset += page_size
         with STATE_LOCK:
-            for item in rows:
-                _ingest_item(item)
             STATE["supabase_loaded"] = True
             STATE["supabase_last_error"] = None
     except Exception as exc:
@@ -798,6 +970,13 @@ def check_live_alerts_and_spikes(entry, usd_eq):
 def discover_live():
     try:
         html = http_get(CHANNEL_LIVE_URL)
+        cid_m = re.search(r'"externalId":"(UC[a-zA-Z0-9_-]{20,26})"', html)
+        if not cid_m:
+            cid_m = re.search(r'"channelId":"(UC[a-zA-Z0-9_-]{20,26})"', html)
+        if cid_m:
+            with SUBS_LOCK:
+                if not os.environ.get("YT_CHANNEL_ID"):
+                    SUBS_STATE["channel_id"] = cid_m.group(1)
         is_live = '"isLive":true' in html or '"style":"LIVE"' in html
         live_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"[^}]{0,400}"isLive":true', html)
         if not live_m:
@@ -813,14 +992,164 @@ def discover_live():
     return None, "Sin directo activo", False
 
 
+def _parse_abbreviated_count(txt):
+    if not txt:
+        return None
+    s = txt.replace("\xa0", " ").strip().lower()
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(k|m|b|mil|millon(?:es)?)", s)
+    if not m:
+        digits = re.sub(r"[^\d]", "", s)
+        return int(digits) if digits else None
+    val = float(m.group(1).replace(",", "."))
+    unit = m.group(2)
+    if unit in ("k", "mil"):
+        return int(round(val * 1_000))
+    if unit == "m" or unit.startswith("millon"):
+        return int(round(val * 1_000_000))
+    if unit == "b":
+        return int(round(val * 1_000_000_000))
+    return int(round(val))
+
+
+def fetch_channel_subscribers():
+    with SUBS_LOCK:
+        cid = SUBS_STATE["channel_id"] or CHANNEL_ID
+    now_ts = time.time()
+    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    result = None
+    last_err = None
+
+    # 1. Primary: socialcounts.org live estimation + official API rounded count
+    try:
+        data = json.loads(http_get(f"https://api.socialcounts.org/youtube-live-subscriber-count/{cid}"))
+        ctrs = data.get("counters", {})
+        est = ctrs.get("estimation", {})
+        api = ctrs.get("api", {})
+        sub_est = est.get("subscriberCount")
+        sub_api = api.get("subscriberCount")
+        if isinstance(sub_est, (int, float)) and sub_est > 0:
+            result = {
+                "count": int(sub_est),
+                "api_count": int(sub_api) if isinstance(sub_api, (int, float)) else None,
+                "views": int(est.get("viewCount") or api.get("viewCount") or 0) or None,
+                "videos": int(est.get("videoCount") or api.get("videoCount") or 0) or None,
+                "source": "socialcounts.org",
+                "is_estimate": True,
+            }
+    except Exception as exc:
+        last_err = f"socialcounts: {exc}"
+
+    # 2. Fallback 1: backend.mixerno.space
+    if not result:
+        try:
+            data = json.loads(http_get(f"https://backend.mixerno.space/api/youtube/estv3/{cid}"))
+            items = data.get("items") or []
+            st = items[0].get("statistics", {}) if items else {}
+            sub_est = st.get("subscriberCount")
+            sub_api = st.get("subscriberCountAPI")
+            if isinstance(sub_est, (int, float)) and sub_est > 0:
+                result = {
+                    "count": int(sub_est),
+                    "api_count": int(sub_api) if isinstance(sub_api, (int, float)) else None,
+                    "views": int(st.get("viewCount") or 0) or None,
+                    "videos": int(st.get("videoCount") or 0) or None,
+                    "source": "mixerno.space",
+                    "is_estimate": True,
+                }
+        except Exception as exc:
+            last_err = f"mixerno: {exc}"
+
+    # 3. Fallback 2: YouTube channel page official abbreviated count
+    if not result:
+        try:
+            html = http_get(f"https://www.youtube.com/channel/{cid}", extra_headers={"Accept-Language": "en-US,en;q=0.9"})
+            m = re.search(r'"accessibilityLabel":"([\d.,]+\s*(?:million|thousand|billion|[KMB])\s*subscribers)', html, re.I)
+            if not m:
+                m = re.search(r'"subscriberCountText":\{"accessibility":\{"accessibilityData":\{"label":"([^"]*subscribers?)"', html, re.I)
+            if m:
+                parsed = _parse_abbreviated_count(m.group(1))
+                if parsed and parsed > 0:
+                    result = {
+                        "count": parsed,
+                        "api_count": parsed,
+                        "views": None,
+                        "videos": None,
+                        "source": "youtube (oficial)",
+                        "is_estimate": False,
+                    }
+        except Exception as exc:
+            last_err = f"youtube: {exc}"
+
+    with SUBS_LOCK:
+        if result:
+            SUBS_STATE["count"] = result["count"]
+            SUBS_STATE["api_count"] = result["api_count"]
+            SUBS_STATE["views"] = result["views"]
+            SUBS_STATE["videos"] = result["videos"]
+            SUBS_STATE["source"] = result["source"]
+            SUBS_STATE["is_estimate"] = result["is_estimate"]
+            SUBS_STATE["updated_at"] = now_str
+            SUBS_STATE["error"] = None
+            if SUBS_STATE["start_count"] is None:
+                SUBS_STATE["start_count"] = result["count"]
+            SUBS_STATE["delta"] = result["count"] - SUBS_STATE["start_count"]
+            hist = SUBS_STATE["history"]
+            if not hist or (now_ts - hist[-1]["t"]) >= 12:
+                hist.append({"t": int(now_ts), "count": result["count"]})
+                if len(hist) > 60:
+                    SUBS_STATE["history"] = hist[-60:]
+        else:
+            SUBS_STATE["error"] = last_err or "Sin datos de suscriptores"
+
+
+def subscriber_loop():
+    while True:
+        try:
+            fetch_channel_subscribers()
+        except Exception as exc:
+            with SUBS_LOCK:
+                SUBS_STATE["error"] = str(exc)
+        time.sleep(15)
+
+
 def get_chat_init(video_id):
     html = http_get(f"https://www.youtube.com/live_chat?v={video_id}")
     key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
     ver_m = re.search(r'"clientVersion":"([^"]+)"', html)
-    cont_m = re.search(r'"continuation":"([^"]+)"', html)
-    if not key_m or not cont_m:
-        return None, None, None
-    return key_m.group(1), (ver_m.group(1) if ver_m else "2.20261217.11.00"), cont_m.group(1)
+    if not key_m:
+        return None, None, None, "—"
+    ver = ver_m.group(1) if ver_m else "2.20261217.11.00"
+
+    # ALWAYS prefer "Live chat" / "Chat en directo" (ALL unfiltered messages & Super Chats)
+    # instead of "Top chat" / "Chat destacado" which silently drops items!
+    sub_conts = re.findall(
+        r'"title":"([^"]+)","selected":(true|false),"continuation":\{"reloadContinuationData":\{"continuation":"([^"]+)"',
+        html,
+    )
+    chosen_cont = None
+    chosen_mode = "Top chat"
+    if sub_conts:
+        for title, sel, ctok in sub_conts:
+            tl = strip_accents(title.lower())
+            if any(k in tl for k in ("live chat", "chat en directo", "chat en vivo", "todos", "all messages")):
+                chosen_cont = ctok
+                chosen_mode = title
+                break
+        if not chosen_cont:
+            # Fallback: pick the non-selected option (normally Live chat)
+            unselected = [(t, c) for t, s, c in sub_conts if s == "false"]
+            if unselected:
+                chosen_mode, chosen_cont = unselected[-1]
+            else:
+                chosen_mode, _, chosen_cont = sub_conts[0]
+
+    if not chosen_cont:
+        cont_m = re.search(r'"continuation":"([^"]+)"', html)
+        if not cont_m:
+            return None, None, None, "—"
+        chosen_cont = cont_m.group(1)
+        chosen_mode = "Default"
+    return key_m.group(1), ver, chosen_cont, chosen_mode
 
 
 def _extract_runs_text(node):
@@ -829,8 +1158,90 @@ def _extract_runs_text(node):
     if "simpleText" in node:
         return node["simpleText"]
     if "runs" in node:
-        return "".join(r.get("text", "") for r in node["runs"])
+        parts = []
+        for r in node["runs"]:
+            if "text" in r:
+                parts.append(r["text"])
+            elif "emoji" in r:
+                em = r["emoji"]
+                eid = em.get("emojiId", "")
+                shortcuts = em.get("shortcuts") or []
+                if not em.get("isCustomEmoji") and eid and not eid.isascii():
+                    parts.append(eid)
+                elif shortcuts:
+                    parts.append(shortcuts[0])
+                elif eid:
+                    parts.append(eid)
+        return "".join(parts)
     return ""
+
+
+def _ts_from_usec(usec_val):
+    if usec_val:
+        try:
+            sec = int(usec_val) / 1_000_000.0
+            if sec > 1_500_000_000:
+                return datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        except Exception:
+            pass
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _record_paid_item(r, sc_type, vid, from_ticker=False):
+    if not r:
+        return False
+    sid = r.get("id")
+    if not sid:
+        return False
+    with STATE_LOCK:
+        if sid in STATE["seen_ids"]:
+            return False
+
+    author = _extract_runs_text(r.get("authorName")) or "Anónimo"
+    amt_text = _extract_runs_text(r.get("purchaseAmountText")) or "$0"
+    msg = _extract_runs_text(r.get("message"))
+    if not msg and sc_type == "SuperSticker":
+        lbl = (
+            r.get("sticker", {}).get("accessibility", {}).get("accessibilityData", {}).get("label")
+            or r.get("stickerTooltip", "")
+        )
+        sticker_note = f"[Sticker: {lbl}]" if lbl else "[Super Sticker]"
+    else:
+        sticker_note = None
+
+    val, curr = parse_amount(amt_text)
+    usd_eq, _ = convert_to_usd(val, curr)
+    participant, match_reason = classify_participant(msg)
+    ts_str = _ts_from_usec(r.get("timestampUsec"))
+
+    entry = {
+        "id": sid,
+        "timestamp": ts_str,
+        "video_id": vid,
+        "type": sc_type,
+        "author": author,
+        "amount_text": amt_text,
+        "amount_val": val,
+        "currency": curr,
+        "participant": participant,
+        "match_reason": match_reason,
+        "message": msg if msg else (sticker_note or ""),
+        "source": "ticker" if from_ticker else "chat",
+    }
+    with STATE_LOCK:
+        if sid in STATE["seen_ids"]:
+            return False
+        STATE["seen_ids"].add(sid)
+        STATE["superchats"].append(entry)
+        if from_ticker:
+            STATE["ticker_superchats"] += 1
+        ins_term = detect_alofoke_insult(msg)
+        if ins_term:
+            record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
+    append_superchat(entry)
+    if not from_ticker:
+        check_live_alerts_and_spikes(entry, usd_eq)
+    return True
 
 
 def tracker_loop():
@@ -862,15 +1273,17 @@ def tracker_loop():
                 time.sleep(30)
                 continue
 
-            api_key, client_ver, cont = get_chat_init(vid)
+            api_key, client_ver, cont, chat_mode = get_chat_init(vid)
             if not api_key or not cont:
                 with STATE_LOCK:
                     STATE["last_error"] = "No se pudo obtener el token de live chat."
                 time.sleep(20)
                 continue
+            with STATE_LOCK:
+                STATE["chat_mode"] = chat_mode
 
             while True:
-                # Periodically check if channel switched to a new stream (e.g. Día 28 -> Día 29)
+                # Periodically check if channel switched to a new stream (e.g. Día 29 -> Día 30)
                 if (time.time() - last_discover_ts) > 240:
                     last_discover_ts = time.time()
                     new_vid, _, new_live = discover_live()
@@ -896,7 +1309,26 @@ def tracker_loop():
                     STATE["total_chat_actions"] += len(actions)
 
                 for act in actions:
+                    # 0. Pinned Super Chat / Super Sticker ticker (recovers active paid items on start/reconnect!)
+                    ticker_item = act.get("addLiveChatTickerItemAction", {}).get("item", {})
+                    if ticker_item:
+                        tpm = ticker_item.get("liveChatTickerPaidMessageItemRenderer")
+                        if tpm:
+                            inner = tpm.get("showItemEndpoint", {}).get("showLiveChatItemEndpoint", {}).get("renderer", {})
+                            pm = inner.get("liveChatPaidMessageRenderer")
+                            if pm:
+                                _record_paid_item(pm, "SuperChat", vid, from_ticker=True)
+                        tps = ticker_item.get("liveChatTickerPaidStickerItemRenderer")
+                        if tps:
+                            inner = tps.get("showItemEndpoint", {}).get("showLiveChatItemEndpoint", {}).get("renderer", {})
+                            ps = inner.get("liveChatPaidStickerRenderer")
+                            if ps:
+                                _record_paid_item(ps, "SuperSticker", vid, from_ticker=True)
+                        continue
+
                     item = act.get("addChatItemAction", {}).get("item", {})
+                    if not item:
+                        continue
 
                     # 1. Normal live chat -> organic mentions + Alofoke insult counter
                     txt_r = item.get("liveChatTextMessageRenderer")
@@ -907,11 +1339,9 @@ def tracker_loop():
                                 is_new_chat = cid not in STATE["seen_chat_ids"]
                                 if is_new_chat:
                                     STATE["seen_chat_ids"].add(cid)
-                                    if len(STATE["seen_chat_ids"]) > 20000:
-                                        STATE["seen_chat_ids"].clear()
                             if is_new_chat:
                                 c_msg = _extract_runs_text(txt_r.get("message"))
-                                c_author = txt_r.get("authorName", {}).get("simpleText", "Anónimo")
+                                c_author = _extract_runs_text(txt_r.get("authorName")) or "Anónimo"
                                 ins_term = detect_alofoke_insult(c_msg)
                                 cp, creason = classify_participant(c_msg)
                                 with STATE_LOCK:
@@ -922,8 +1352,28 @@ def tracker_loop():
                                         STATE["total_chat_mentions"] += 1
                                         if creason in ("team", "apoyo"):
                                             STATE["chat_mentions"][cp]["support"] += 1
-                                    elif creason == "negativo":
-                                        pass
+                        continue
+
+                    # 1b. YouTube Live Gifts / Jewels (tracked separately — no USD price exposed in payload)
+                    gift_vm = item.get("giftMessageViewModel")
+                    if gift_vm:
+                        gid = gift_vm.get("id")
+                        if gid:
+                            with STATE_LOCK:
+                                if gid not in STATE["seen_gift_ids"]:
+                                    STATE["seen_gift_ids"].add(gid)
+                                    g_author = (gift_vm.get("authorName", {}).get("content") or "Anónimo").strip()
+                                    g_text = (gift_vm.get("text", {}).get("content") or "Regalo").strip()
+                                    g_name = re.sub(r"^sent\s+", "", g_text, flags=re.I).strip() or g_text
+                                    STATE["gifts_total"] += 1
+                                    STATE["gifts_by_type"][g_name] = STATE["gifts_by_type"].get(g_name, 0) + 1
+                                    STATE["gifts_recent"].append({
+                                        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                                        "author": g_author,
+                                        "gift": g_name,
+                                    })
+                                    if len(STATE["gifts_recent"]) > 40:
+                                        STATE["gifts_recent"] = STATE["gifts_recent"][-40:]
                         continue
 
                     # 2. Memberships & gifted memberships
@@ -966,43 +1416,8 @@ def tracker_loop():
                     if not r:
                         r = item.get("liveChatPaidStickerRenderer")
                         sc_type = "SuperSticker"
-                    if not r:
-                        continue
-                    sid = r.get("id")
-                    if not sid:
-                        continue
-                    with STATE_LOCK:
-                        if sid in STATE["seen_ids"]:
-                            continue
-
-                    author = r.get("authorName", {}).get("simpleText", "Anónimo")
-                    amt_text = r.get("purchaseAmountText", {}).get("simpleText", "$0")
-                    msg = _extract_runs_text(r.get("message"))
-                    val, curr = parse_amount(amt_text)
-                    usd_eq, _ = convert_to_usd(val, curr)
-                    participant, match_reason = classify_participant(msg)
-
-                    entry = {
-                        "id": sid,
-                        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                        "video_id": vid,
-                        "type": sc_type,
-                        "author": author,
-                        "amount_text": amt_text,
-                        "amount_val": val,
-                        "currency": curr,
-                        "participant": participant,
-                        "match_reason": match_reason,
-                        "message": msg,
-                    }
-                    with STATE_LOCK:
-                        STATE["seen_ids"].add(sid)
-                        STATE["superchats"].append(entry)
-                        ins_term = detect_alofoke_insult(msg)
-                        if ins_term:
-                            record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
-                    append_superchat(entry)
-                    check_live_alerts_and_spikes(entry, usd_eq)
+                    if r:
+                        _record_paid_item(r, sc_type, vid, from_ticker=False)
 
                 next_cont = None
                 wait_ms = 3000
@@ -1037,6 +1452,22 @@ def build_stats():
         off_pts = dict(OFFICIAL_STATE["points"])
         off_total = OFFICIAL_STATE["total_pts"]
 
+    with SUBS_LOCK:
+        subs_snapshot = {
+            "channel_id": SUBS_STATE["channel_id"],
+            "count": SUBS_STATE["count"],
+            "api_count": SUBS_STATE["api_count"],
+            "start_count": SUBS_STATE["start_count"],
+            "delta": SUBS_STATE["delta"],
+            "views": SUBS_STATE["views"],
+            "videos": SUBS_STATE["videos"],
+            "source": SUBS_STATE["source"],
+            "is_estimate": SUBS_STATE["is_estimate"],
+            "updated_at": SUBS_STATE["updated_at"],
+            "error": SUBS_STATE["error"],
+            "history": list(SUBS_STATE["history"][-40:]),
+        }
+
     with STATE_LOCK:
         scs = list(STATE["superchats"])
         totals_by_currency = {}
@@ -1044,6 +1475,8 @@ def build_stats():
         total_usd_equiv = 0.0
         unconverted = {}
         hourly_map = {}
+        reason_counts = {}
+        unassigned_recent = []
         by_participant = {
             name: {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "donors": {}}
             for name in PARTICIPANT_NAMES
@@ -1059,7 +1492,13 @@ def build_stats():
             v = float(s.get("amount_val", 0.0))
             ts = s.get("timestamp", "")
             usd_eq, fx_rate = convert_to_usd(v, c)
-            reason = s.get("match_reason", "")
+            reason = s.get("match_reason", "") or "sin_nombre"
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            if p == "Sin asignar":
+                unassigned_recent.append({
+                    "timestamp": ts, "author": author, "amount_text": s.get("amount_text", ""),
+                    "usd_equiv": usd_eq, "reason": reason, "message": s.get("message", ""),
+                })
 
             totals_by_currency[c] = round(totals_by_currency.get(c, 0.0) + v, 2)
             currency_usd_equiv[c] = round(currency_usd_equiv.get(c, 0.0) + usd_eq, 2)
@@ -1205,6 +1644,23 @@ def build_stats():
                 "gifted": STATE["gifted_memberships_total"],
                 "recent": list(reversed(STATE["memberships_recent"][-25:])),
             },
+            "gifts": {
+                "total": STATE["gifts_total"],
+                "top_types": [
+                    {"gift": k, "count": v}
+                    for k, v in sorted(STATE["gifts_by_type"].items(), key=lambda kv: -kv[1])[:8]
+                ],
+                "recent": list(reversed(STATE["gifts_recent"][-15:])),
+            },
+            "subscribers": subs_snapshot,
+            "audit": {
+                "chat_mode": STATE["chat_mode"],
+                "ticker_superchats": STATE["ticker_superchats"],
+                "reason_counts": reason_counts,
+                "unassigned_with_text": sum(1 for x in unassigned_recent if (x["message"] or "").strip()),
+                "unassigned_recent": list(reversed(unassigned_recent[-30:])),
+                "unconverted_currencies": unconverted,
+            },
             "official": {
                 "cut_title": off_title,
                 "fetched_at": off_fetched,
@@ -1307,7 +1763,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   .summary-strip {
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 0.9fr);
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.7fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 1.05fr) minmax(0, 0.8fr);
     border-bottom: 1px solid var(--rule); background: var(--surface); width: 100%;
   }
   .sum-cell { padding: 16px 22px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -1448,8 +1904,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     .summary-strip { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
     .sum-cell { padding: 10px 12px; border-bottom: 1px solid var(--rule); min-width: 0; overflow: hidden; }
     .sum-cell:nth-child(2n) { border-right: none; }
-    .sum-cell:nth-child(5) { grid-column: 1 / -1; border-right: none; border-bottom: none; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 8px; }
-    .sum-cell:nth-child(5) .sum-val.sm { margin-top: 0; font-size: 22px; }
+    .sum-cell:nth-child(5), .sum-cell:nth-child(6) { border-bottom: none; }
     .sum-val { font-size: 26px; }
     .sum-val.sm { font-size: 18px; margin-top: 3px; }
     .sum-label { font-size: 9.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1537,6 +1992,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span class="sum-label">Mayor donador</span>
       <div class="sum-val sm" id="topDonorGlobal">—</div>
       <span class="sum-sub" id="topDonorSub">0 mensajes leídos</span>
+    </div>
+    <div class="sum-cell" id="subsCell">
+      <span class="sum-label">Suscriptores canal (vivo)</span>
+      <div class="sum-val sm" id="subsVal">—</div>
+      <span class="sum-sub" id="subsSub">Consultando...</span>
     </div>
     <button class="sum-cell sum-click" type="button" onclick="setView('insults')">
       <span class="sum-label">Insultos a Alofoke</span>
@@ -1631,8 +2091,9 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
 
     <div class="an-block" style="border-right:none;border-bottom:none">
-      <div class="an-title">ESTADO DE ALERTAS, PERSISTENCIA Y DIRECTOS <span>Configurables vía env vars en Render</span></div>
+      <div class="an-title">ESTADO DE ALERTAS, AUDITORÍA Y DIRECTOS <span>Configurables vía env vars en Render</span></div>
       <div class="status-row" id="integGrid"></div>
+      <div id="auditReasons" style="margin-top:12px;font-family:var(--font-mono);font-size:11px;color:var(--muted)"></div>
     </div>
   </section>
 
@@ -1752,6 +2213,24 @@ function render(d) {
   const ins = d.alofoke_insults || { total: 0, chat: 0, superchat: 0, recent: [] };
   document.getElementById("insultTotal").textContent = Number(ins.total || 0).toLocaleString("en-US");
   document.getElementById("insultSub").textContent = `${ins.chat || 0} chat · ${ins.superchat || 0} SC`;
+
+  const subs = d.subscribers || {};
+  const subsEl = document.getElementById("subsVal");
+  const subsSub = document.getElementById("subsSub");
+  const subsCell = document.getElementById("subsCell");
+  if (subs.count) {
+    subsEl.textContent = Number(subs.count).toLocaleString("en-US");
+    const dl = Number(subs.delta || 0);
+    const dlTxt = dl > 0 ? `▲ +${dl.toLocaleString("en-US")}` : (dl < 0 ? `▼ ${dl.toLocaleString("en-US")}` : "0");
+    const dlColor = dl > 0 ? "#4ade80" : (dl < 0 ? "#f87171" : "var(--muted)");
+    const apiTxt = subs.api_count ? `API ${(subs.api_count / 1e6).toFixed(2)}M` : "";
+    const tag = subs.is_estimate ? "est." : "oficial";
+    subsSub.innerHTML = `<span style="color:${dlColor}">${esc(dlTxt)}</span> · ${esc(apiTxt)} ${esc(tag)}`;
+    subsCell.title = `Fuente: ${subs.source || "—"} | Vistas: ${subs.views ? Number(subs.views).toLocaleString("en-US") : "—"} | Videos: ${subs.videos || "—"} | Actualizado: ${subs.updated_at || "—"}`;
+  } else {
+    subsEl.textContent = "—";
+    subsSub.textContent = subs.error ? "Reintentando..." : "Consultando...";
+  }
   document.getElementById("insStatAll").textContent = Number(ins.total || 0).toLocaleString("en-US");
   document.getElementById("insStatChat").textContent = Number(ins.chat || 0).toLocaleString("en-US");
   document.getElementById("insStatSc").textContent = Number(ins.superchat || 0).toLocaleString("en-US");
@@ -1826,7 +2305,7 @@ function render(d) {
   document.getElementById("lbRows").innerHTML = rowsHtml + uHtml;
 
   // Live Feed
-  const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
+  const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", emoji: "emoji", aproximado: "aprox.", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
   const recent = (d.recent || []).filter(s => !q || (s.author||"").toLowerCase().includes(q) || (s.participant||"").toLowerCase().includes(q) || (s.message||"").toLowerCase().includes(q));
   document.getElementById("feedCount").textContent = `${recent.length} envíos`;
   document.getElementById("feedList").innerHTML = recent.length
@@ -1892,19 +2371,32 @@ function render(d) {
     : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin monedas registradas.</div>`;
 
   const mem = d.memberships || { total: 0, gifted: 0, recent: [] };
-  document.getElementById("memMeta").textContent = `${mem.total} nuevas · ${mem.gifted} regaladas`;
-  document.getElementById("memList").innerHTML = (mem.recent && mem.recent.length)
-    ? mem.recent.slice(0, 10).map(m => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(m.type)}</span> <b>${esc(m.author)}</b> · <span style="color:var(--muted)">${esc(m.text)}</span></div>`).join("")
-    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Esperando compras o regalos de membresías en el chat en vivo...</div>`;
+  const gf = d.gifts || { total: 0, top_types: [], recent: [] };
+  document.getElementById("memMeta").textContent = `${mem.total} nuevas · ${mem.gifted} regaladas · ${gf.total} gifts`;
+  const memRows = (mem.recent && mem.recent.length)
+    ? mem.recent.slice(0, 8).map(m => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(m.type)}</span> <b>${esc(m.author)}</b> · <span style="color:var(--muted)">${esc(m.text)}</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted);padding-bottom:6px">Esperando compras o regalos de membresías en el chat en vivo...</div>`;
+  const giftSummary = gf.total > 0
+    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--rule);font-family:var(--font-mono);font-size:10.5px;color:var(--muted)">LIVE GIFTS (${gf.total}): ${(gf.top_types||[]).map(t => `${esc(t.gift)} ×${t.count}`).join(" · ")}</div>`
+    : "";
+  document.getElementById("memList").innerHTML = memRows + giftSummary;
 
   const ig = d.integrations || {};
+  const aud = d.audit || {};
+  const unconvKeys = Object.keys(aud.unconverted_currencies || {});
   document.getElementById("integGrid").innerHTML = `
+    <div class="st-tile"><div class="k">MODO DE CHAT</div><div class="v">${esc(aud.chat_mode || "—")}</div></div>
+    <div class="st-tile"><div class="k">TICKER SC RECUPERADOS</div><div class="v">${Number(aud.ticker_superchats || 0)}</div></div>
+    <div class="st-tile"><div class="k">SUSCRIPTORES (FUENTE)</div><div class="v">${esc(subs.source || "—")}</div></div>
     <div class="st-tile"><div class="k">SUPABASE (POSTGRES)</div><div class="v ${ig.supabase?'':'off'}">${ig.supabase ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
-    <div class="st-tile"><div class="k">TELEGRAM ALERTS</div><div class="v ${ig.telegram?'':'off'}">${ig.telegram ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
-    <div class="st-tile"><div class="k">DISCORD WEBHOOK</div><div class="v ${ig.discord?'':'off'}">${ig.discord ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
+    <div class="st-tile"><div class="k">TELEGRAM / DISCORD</div><div class="v ${(ig.telegram||ig.discord)?'':'off'}">${ig.telegram?'TG ':''}${ig.discord?'DC':''}${(!ig.telegram&&!ig.discord)?'Pendiente':''}</div></div>
     <div class="st-tile"><div class="k">AUTO-CAMBIO DIRECTO</div><div class="v">${(d.stream_history||[]).length} stream(s) · c/4 min</div></div>
     <div class="st-tile"><div class="k">ALERTA MONTO MÍN.</div><div class="v">$${Number(ig.alert_min_usd||50).toFixed(0)} USD · ${ig.alerts_sent||0} enviadas</div></div>
-    <div class="st-tile"><div class="k">FX EN VIVO</div><div class="v">${esc(fxSrc)}</div></div>`;
+    <div class="st-tile"><div class="k">FX EN VIVO</div><div class="v">${esc(fxSrc)}${unconvKeys.length?` · Sin conv: ${esc(unconvKeys.join(","))}`:''}</div></div>`;
+  const rcEntries = Object.entries(aud.reason_counts || {}).sort((a,b) => b[1] - a[1]);
+  document.getElementById("auditReasons").innerHTML = rcEntries.length
+    ? `Auditoría de clasificación: ${rcEntries.map(([k,v]) => `<b style="color:var(--ink)">${esc(reasonLabels[k]||k)}</b> ${v}`).join(" · ")} · Sin asignar c/texto: <b style="color:${(aud.unassigned_with_text||0)>0?'#fca5a5':'var(--ink)'}">${aud.unassigned_with_text||0}</b> · <a href="/api/audit" target="_blank" style="color:var(--ink-soft);text-decoration:underline">/api/audit</a>`
+    : "";
 }
 
 async function refresh() {
@@ -1931,6 +2423,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/stats"):
             body = json.dumps(build_stats(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/api/audit"):
+            st = build_stats()
+            audit_payload = {
+                "video_id": st["video_id"],
+                "total_superchats": st["total_superchats"],
+                "total_usd_equiv": st["total_usd_equiv"],
+                "subscribers": st["subscribers"],
+                "audit": st["audit"],
+                "gifts": st["gifts"],
+                "fx": st["fx"],
+            }
+            body = json.dumps(audit_payload, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1969,6 +2479,8 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 if __name__ == "__main__":
     t = threading.Thread(target=tracker_loop, daemon=True)
     t.start()
+    ts = threading.Thread(target=subscriber_loop, daemon=True)
+    ts.start()
     with ThreadedTCPServer(("0.0.0.0", PORT), Handler) as httpd:
         print(f"Alofoke Super Chat Tracker listening on port {PORT}", flush=True)
         httpd.serve_forever()

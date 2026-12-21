@@ -3067,6 +3067,16 @@ DASHBOARD_HTML = r"""<!doctype html>
   .kpi4-cell:last-child { border-right: none; }
 
   .an-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); border-bottom: 1px solid var(--rule); }
+  .aud-top-grid { display: grid; grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr); border-bottom: 1px solid var(--rule); }
+  .tv-card { background: #0b0c0f; border: 1px solid #22232b; border-radius: 3px; padding: 10px 12px 8px; position: relative; }
+  .tv-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-family: var(--font-mono); font-size: 10.5px; }
+  .tv-sym { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .tv-sym b { color: #f3f3f1; font-size: 13px; letter-spacing: 0.03em; }
+  .tv-ohlc { font-family: var(--font-mono); font-size: 9.5px; color: #8a8a93; margin-bottom: 6px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .tv-wrap { position: relative; width: 100%; height: 240px; }
+  .tv-wrap.sm { height: 150px; }
+  .tv-wrap canvas { width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: none; }
+  .tv-tip { position: absolute; pointer-events: none; display: none; background: rgba(15,16,20,0.96); border: 1px solid #353744; padding: 5px 8px; font-family: var(--font-mono); font-size: 10px; color: #f3f3f1; border-radius: 2px; z-index: 5; white-space: nowrap; }
   .an-block { padding: 18px 22px; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); min-width: 0; }
   .an-block:last-child { border-right: none; }
   .an-title { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; color: var(--ink); letter-spacing: 0.04em; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -3178,7 +3188,8 @@ DASHBOARD_HTML = r"""<!doctype html>
     .d-row { grid-template-columns: 22px minmax(0, 1fr) 36px 72px; gap: 6px; font-size: 11px; }
     .d-track { display: none; }
 
-    .donors-view.active, .an-grid { grid-template-columns: minmax(0, 1fr); }
+    .donors-view.active, .an-grid, .aud-top-grid { grid-template-columns: minmax(0, 1fr); }
+    .tv-wrap { height: 210px; }
     .an-block { border-right: none; padding: 14px 12px; }
     .cmp-head, .cmp-row { grid-template-columns: minmax(90px, 1fr) 54px 54px 66px; font-size: 10px; }
     .cmp-hide-m { display: none; }
@@ -3320,17 +3331,38 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi4-cell"><div class="sum-label">Maratón 24/7 &amp; Uptime</div><div class="sum-val sm" id="audUptime">—</div><div class="sum-sub" id="audMarathon">—</div></div>
     </div>
 
-    <div class="an-grid" style="grid-template-columns:minmax(0,0.85fr) minmax(0,1.15fr)">
+    <div class="aud-top-grid">
       <div class="an-block" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center">
         <div class="an-title" style="width:100%">AGUJA DE SUSCRIPTORES (24H) <span id="gaugeSpanLabel">Pérdida vs ganancia</span></div>
         <div id="bigGauge" style="width:100%;max-width:340px"></div>
-        <div id="gaugeFoot" style="font-family:var(--font-mono);font-size:11px;color:var(--muted);margin-top:4px">—</div>
+        <div id="gaugeFoot" style="font-family:var(--font-mono);font-size:11px;color:var(--muted);margin-top:6px">—</div>
       </div>
-      <div class="an-block">
-        <div class="an-title">HISTORIAL DE SUSCRIPTORES (24H) <span id="subsChartMeta">Persistido en Supabase</span></div>
-        <div id="subsChart"></div>
+      <div class="an-block" style="border-right:none">
+        <div class="tv-card">
+          <div class="tv-bar">
+            <div class="tv-sym">
+              <b>ALOFOKE / SUBS</b>
+              <span id="tvLivePrice" style="font-weight:700;font-size:13px">—</span>
+              <span id="tvLiveDelta" style="font-size:10.5px">—</span>
+            </div>
+            <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+              <button class="w-pill" type="button" data-tf="15m" onclick="setTvTf('15m')">15m</button>
+              <button class="w-pill" type="button" data-tf="1h" onclick="setTvTf('1h')">1h</button>
+              <button class="w-pill" type="button" data-tf="6h" onclick="setTvTf('6h')">6h</button>
+              <button class="w-pill on" type="button" data-tf="24h" onclick="setTvTf('24h')">24h</button>
+              <span style="width:1px;height:14px;background:#2a2b34;margin:0 2px"></span>
+              <button class="w-pill on" type="button" id="tvModeArea" onclick="setTvMode('area')">Línea</button>
+              <button class="w-pill" type="button" id="tvModeCandle" onclick="setTvMode('candle')">Velas</button>
+            </div>
+          </div>
+          <div class="tv-ohlc" id="tvOhlc">O — · H — · L — · C —</div>
+          <div class="tv-wrap">
+            <canvas id="subsChartCanvas"></canvas>
+            <div class="tv-tip" id="subsTip"></div>
+          </div>
+        </div>
         <div class="an-title" style="margin-top:14px">LIKES DEL DIRECTO (24H) <span id="likesChartMeta">YouTube live</span></div>
-        <div id="likesChart"></div>
+        <div class="tv-wrap sm"><canvas id="likesChartCanvas"></canvas></div>
       </div>
     </div>
 
@@ -3488,7 +3520,7 @@ function setView(v) {
   const iv = document.getElementById("insultsView");
   mg.classList.add("hidden"); dv.classList.remove("active"); au.classList.remove("active"); av.classList.remove("active"); iv.classList.remove("active");
   if (v === "donors") dv.classList.add("active");
-  else if (v === "audience") au.classList.add("active");
+  else if (v === "audience") { au.classList.add("active"); setTimeout(() => { if (lastData && lastData.subscribers) drawTradingSubs(lastData.subscribers); }, 30); }
   else if (v === "analysis") av.classList.add("active");
   else if (v === "insults") iv.classList.add("active");
   else { mg.classList.remove("hidden"); mg.setAttribute("data-mobile-tab", v === "feed" ? "feed" : "ranking"); }
@@ -3595,14 +3627,14 @@ function renderSubsGauge(subs, compact) {
   const spanTxt = spanH == null ? "sesión" : (spanH >= 23 ? "24h" : (spanH >= 1 ? `${spanH.toFixed(1)}h` : `${Math.max(1, Math.round(spanH * 60))}m`));
 
   if (compact) {
-    return `<svg viewBox="0 0 100 62" width="68" height="42" role="img" aria-label="Aguja ${raw}">
-      <path d="M 10 52 A 40 40 0 0 1 50 12" fill="none" stroke="#e10600" stroke-width="7" stroke-linecap="butt" opacity="0.85"/>
-      <path d="M 50 12 A 40 40 0 0 1 90 52" fill="none" stroke="#4ade80" stroke-width="7" stroke-linecap="butt" opacity="0.72"/>
-      <g transform="rotate(${angle.toFixed(1)} 50 52)" style="transition:transform 0.7s cubic-bezier(0.22,1,0.36,1)">
-        <line x1="50" y1="52" x2="50" y2="17" stroke="#f3f3f1" stroke-width="2.6" stroke-linecap="round"/>
+    return `<svg viewBox="0 0 108 72" width="72" height="48" role="img" aria-label="Aguja ${raw}" style="display:block">
+      <path d="M 14 52 A 40 40 0 0 1 54 12" fill="none" stroke="#e10600" stroke-width="7" stroke-linecap="butt" opacity="0.9"/>
+      <path d="M 54 12 A 40 40 0 0 1 94 52" fill="none" stroke="#22c55e" stroke-width="7" stroke-linecap="butt" opacity="0.78"/>
+      <g transform="rotate(${angle.toFixed(1)} 54 52)" style="transition:transform 0.7s cubic-bezier(0.22,1,0.36,1)">
+        <line x1="54" y1="52" x2="54" y2="17" stroke="#f3f3f1" stroke-width="2.6" stroke-linecap="round"/>
       </g>
-      <circle cx="50" cy="52" r="4.5" fill="${color}" stroke="#080809" stroke-width="1.5"/>
-      <text x="50" y="61" text-anchor="middle" fill="${color}" font-family="IBM Plex Mono" font-size="8.5" font-weight="600">${raw>0?"+":""}${raw.toLocaleString("en-US")}</text>
+      <circle cx="54" cy="52" r="4.5" fill="${color}" stroke="#080809" stroke-width="1.5"/>
+      <text x="54" y="67" text-anchor="middle" fill="${color}" font-family="IBM Plex Mono" font-size="10" font-weight="600">${raw>0?"+":""}${raw.toLocaleString("en-US")}</text>
     </svg>`;
   }
 
@@ -3610,55 +3642,285 @@ function renderSubsGauge(subs, compact) {
     const a = (f * 90 - 90) * Math.PI / 180;
     const x1 = 150 + Math.cos(a) * 102, y1 = 148 + Math.sin(a) * 102;
     const x2 = 150 + Math.cos(a) * 116, y2 = 148 + Math.sin(a) * 116;
-    const lx = 150 + Math.cos(a) * 84, ly = 148 + Math.sin(a) * 84;
+    const lx = 150 + Math.cos(a) * 82, ly = 148 + Math.sin(a) * 82;
     return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#52525b" stroke-width="2"/>`
       + `<text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="10">${fmtShortK(Math.round(f * maxAbs))}</text>`;
   }).join("");
 
   const label = raw < 0 ? "SUSCRIPTORES PERDIDOS" : (raw > 0 ? "SUSCRIPTORES GANADOS" : "SIN CAMBIO NETO");
-  return `<svg viewBox="0 0 300 198" width="100%" role="img" aria-label="Aguja de cambio de suscriptores">
+  return `<svg viewBox="0 0 300 218" width="100%" role="img" aria-label="Aguja de cambio de suscriptores" style="display:block">
     <path d="M 38 148 A 112 112 0 0 1 150 36" fill="none" stroke="#3a1212" stroke-width="18"/>
     <path d="M 38 148 A 112 112 0 0 1 150 36" fill="none" stroke="#e10600" stroke-width="12" opacity="0.9"/>
     <path d="M 150 36 A 112 112 0 0 1 262 148" fill="none" stroke="#122b1b" stroke-width="18"/>
-    <path d="M 150 36 A 112 112 0 0 1 262 148" fill="none" stroke="#4ade80" stroke-width="12" opacity="0.82"/>
+    <path d="M 150 36 A 112 112 0 0 1 262 148" fill="none" stroke="#22c55e" stroke-width="12" opacity="0.82"/>
     ${ticks}
     <g transform="rotate(${angle.toFixed(1)} 150 148)" style="transition:transform 0.8s cubic-bezier(0.22,1,0.36,1)">
       <polygon points="146,148 154,148 150,42" fill="#f3f3f1"/>
     </g>
     <circle cx="150" cy="148" r="11" fill="${color}" stroke="#0c0c0d" stroke-width="3"/>
-    <text x="150" y="182" text-anchor="middle" fill="${color}" font-family="Barlow Condensed" font-weight="800" font-size="34">${raw > 0 ? "+" : ""}${raw.toLocaleString("en-US")}</text>
-    <text x="150" y="196" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9.5" letter-spacing="1">${label} · ${spanTxt.toUpperCase()}</text>
+    <text x="150" y="186" text-anchor="middle" fill="${color}" font-family="Barlow Condensed" font-weight="800" font-size="36">${raw > 0 ? "+" : ""}${raw.toLocaleString("en-US")}</text>
+    <text x="150" y="206" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9.5" letter-spacing="1">${label} · ${spanTxt.toUpperCase()}</text>
   </svg>`;
 }
 
-function renderLineChart(points, key, strokeColor, emptyTxt) {
-  const valid = (points || []).filter(p => p[key] != null);
-  if (valid.length < 2) return `<div class="empty" style="padding:18px 0">${esc(emptyTxt || "Acumulando muestras...")}</div>`;
-  const vals = valid.map(p => Number(p[key]));
-  const minV = Math.min(...vals), maxV = Math.max(...vals);
-  const span = Math.max(maxV - minV, 1);
-  const w = 640, h = 155, padL = 6, padR = 6, padT = 18, padB = 22;
-  const iw = w - padL - padR, ih = h - padT - padB;
-  const coords = valid.map((p, i) => {
-    const x = padL + (i / (valid.length - 1)) * iw;
-    const y = padT + (1 - (Number(p[key]) - minV) / span) * ih;
-    return [x, y];
-  });
-  const lineD = coords.map((c, i) => (i === 0 ? "M" : "L") + c[0].toFixed(1) + " " + c[1].toFixed(1)).join(" ");
-  const areaD = lineD + ` L ${coords[coords.length-1][0].toFixed(1)} ${(padT+ih).toFixed(1)} L ${coords[0][0].toFixed(1)} ${(padT+ih).toFixed(1)} Z`;
-  const tStart = new Date(valid[0].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const tEnd = new Date(valid[valid.length-1].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img">
-    <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="#252529" stroke-width="1"/>
-    <line x1="${padL}" y1="${padT+ih}" x2="${w-padR}" y2="${padT+ih}" stroke="#252529" stroke-width="1"/>
-    <path d="${areaD}" fill="${strokeColor}" opacity="0.12"/>
-    <path d="${lineD}" fill="none" stroke="${strokeColor}" stroke-width="2"/>
-    <text x="${padL}" y="12" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">Máx ${maxV.toLocaleString("en-US")}</text>
-    <text x="${w-padR}" y="12" text-anchor="end" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">Mín ${minV.toLocaleString("en-US")}</text>
-    <text x="${padL}" y="${h-6}" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${tStart}</text>
-    <text x="${w-padR}" y="${h-6}" text-anchor="end" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${tEnd}</text>
-  </svg>`;
+let tvMode = "area";
+let tvTf = "24h";
+let tvHoverIdx = -1;
+let tvLastPts = [];
+let tvLastSubs = null;
+
+function setTvMode(m) {
+  tvMode = m;
+  document.getElementById("tvModeArea").classList.toggle("on", m === "area");
+  document.getElementById("tvModeCandle").classList.toggle("on", m === "candle");
+  drawTradingSubs(tvLastSubs);
 }
+function setTvTf(tf) {
+  tvTf = tf;
+  document.querySelectorAll("[data-tf]").forEach(b => b.classList.toggle("on", b.dataset.tf === tf));
+  drawTradingSubs(tvLastSubs);
+}
+function filterTvPoints(hist, key) {
+  const valid = (hist || []).filter(p => p && p[key] != null && p.t != null).map(p => ({ t: Number(p.t), v: Number(p[key]) }));
+  if (!valid.length) return [];
+  const nowS = valid[valid.length - 1].t;
+  const spans = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400 };
+  const cut = nowS - (spans[tvTf] || 86400);
+  const filt = valid.filter(p => p.t >= cut);
+  return filt.length >= 2 ? filt : valid;
+}
+function buildCandles(pts, maxBars) {
+  if (pts.length <= 2) return pts.map(p => ({ t: p.t, o: p.v, h: p.v, l: p.v, c: p.v, d: 0 }));
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const nBars = Math.min(maxBars || 24, Math.max(4, Math.floor(pts.length / 2) || 4));
+  const step = Math.max((t1 - t0) / nBars, 1);
+  const bars = [];
+  for (let i = 0; i < nBars; i++) {
+    const a = t0 + i * step, b = (i === nBars - 1) ? t1 + 1 : t0 + (i + 1) * step;
+    const grp = pts.filter(p => p.t >= a && p.t < b);
+    if (!grp.length) continue;
+    const vs = grp.map(x => x.v);
+    const o = grp[0].v, c = grp[grp.length - 1].v;
+    bars.push({ t: grp[grp.length - 1].t, o, h: Math.max(...vs), l: Math.min(...vs), c, d: c - o });
+  }
+  // Connect open to previous close for smooth trading candle continuity
+  for (let i = 1; i < bars.length; i++) {
+    bars[i].o = bars[i - 1].c;
+    bars[i].h = Math.max(bars[i].h, bars[i].o, bars[i].c);
+    bars[i].l = Math.min(bars[i].l, bars[i].o, bars[i].c);
+    bars[i].d = bars[i].c - bars[i].o;
+  }
+  return bars;
+}
+
+function drawTradingCanvas(canvasId, tipId, pts, mode, isSubs) {
+  const cv = document.getElementById(canvasId);
+  if (!cv) return;
+  const rect = cv.parentElement.getBoundingClientRect();
+  const W = Math.max(260, Math.floor(rect.width || 560));
+  const H = Math.max(120, Math.floor(rect.height || 220));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Dark trading terminal background
+  ctx.fillStyle = "#0b0c0f";
+  ctx.fillRect(0, 0, W, H);
+
+  if (pts.length < 2) {
+    ctx.fillStyle = "#71717a";
+    ctx.font = "500 11px 'IBM Plex Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("Esperando 2+ muestras en vivo (c/20s)...", W / 2, H / 2);
+    ctx.textAlign = "left";
+    return;
+  }
+
+  const axisW = 74, padL = 8, padT = 14, padB = 22;
+  const plotW = W - padL - axisW;
+  const volH = mode === "candle" ? 26 : 0;
+  const plotH = H - padT - padB - volH;
+
+  const isCandles = mode === "candle";
+  const data = isCandles ? buildCandles(pts, Math.max(10, Math.min(36, Math.floor(plotW / 14)))) : pts;
+  const vals = isCandles ? data.flatMap(b => [b.h, b.l]) : data.map(p => p.v);
+  let minV = Math.min(...vals), maxV = Math.max(...vals);
+  const rawSpan = maxV - minV;
+  const padV = rawSpan === 0 ? Math.max(10, Math.round(maxV * 0.0001)) : rawSpan * 0.14;
+  minV -= padV; maxV += padV;
+  const span = Math.max(maxV - minV, 1);
+
+  const openV = isCandles ? data[0].o : data[0].v;
+  const closeV = isCandles ? data[data.length - 1].c : data[data.length - 1].v;
+  const net = closeV - openV;
+  const mainCol = net > 0 ? "#22c55e" : (net < 0 ? "#ef4444" : "#94a3b8");
+
+  const yOf = v => padT + (1 - (v - minV) / span) * plotH;
+  const xOf = i => isCandles
+    ? padL + ((i + 0.5) / data.length) * plotW
+    : padL + (i / Math.max(data.length - 1, 1)) * plotW;
+
+  // Horizontal dashed grid + Y-axis labels
+  const gridN = isSubs ? 5 : 3;
+  ctx.font = "500 9.5px 'IBM Plex Mono', monospace";
+  for (let g = 0; g <= gridN; g++) {
+    const f = g / gridN;
+    const val = maxV - f * span;
+    const y = padT + f * plotH;
+    ctx.strokeStyle = "#1c1e26"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+    ctx.fillStyle = "#6f7380"; ctx.textAlign = "left";
+    ctx.fillText(Math.round(val).toLocaleString("en-US"), padL + plotW + 6, y + 3);
+  }
+
+  // Right axis separator & bottom time ticks
+  ctx.strokeStyle = "#262833";
+  ctx.beginPath(); ctx.moveTo(padL + plotW, padT); ctx.lineTo(padL + plotW, H - padB); ctx.stroke();
+  const tSteps = Math.min(4, Math.max(2, Math.floor(plotW / 120)));
+  ctx.fillStyle = "#6f7380"; ctx.textAlign = "center";
+  for (let i = 0; i < tSteps; i++) {
+    const idx = Math.round((i / (tSteps - 1)) * (data.length - 1));
+    const lbl = new Date(data[idx].t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    ctx.fillText(lbl, Math.max(padL + 18, Math.min(padL + plotW - 18, xOf(idx))), H - 7);
+  }
+
+  // Dotted baseline (open price)
+  const yOpen = yOf(openV);
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "rgba(148,163,184,0.35)";
+  ctx.beginPath(); ctx.moveTo(padL, yOpen); ctx.lineTo(padL + plotW, yOpen); ctx.stroke();
+  ctx.restore();
+
+  if (isCandles) {
+    const bw = Math.max(4, Math.min(18, (plotW / data.length) * 0.62));
+    const maxD = Math.max(...data.map(b => Math.abs(b.d)), 1);
+    data.forEach((b, i) => {
+      const cx = xOf(i);
+      const col = b.c > b.o ? "#22c55e" : (b.c < b.o ? "#ef4444" : "#94a3b8");
+      ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(cx, yOf(b.h)); ctx.lineTo(cx, yOf(b.l)); ctx.stroke();
+      const top = yOf(Math.max(b.o, b.c));
+      const bot = yOf(Math.min(b.o, b.c));
+      ctx.fillStyle = col;
+      ctx.fillRect(cx - bw / 2, top, bw, Math.max(2, bot - top));
+      // Delta histogram bar
+      const vh = Math.max(2, (Math.abs(b.d) / maxD) * (volH - 6));
+      ctx.globalAlpha = 0.42;
+      ctx.fillRect(cx - bw / 2, padT + plotH + volH - vh, bw, vh);
+      ctx.globalAlpha = 1;
+    });
+  } else {
+    // Gradient area fill + crisp trading line
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    grad.addColorStop(0, net > 0 ? "rgba(34,197,94,0.28)" : (net < 0 ? "rgba(239,68,68,0.28)" : "rgba(148,163,184,0.18)"));
+    grad.addColorStop(1, "rgba(11,12,15,0)");
+    ctx.beginPath();
+    data.forEach((p, i) => { if (i === 0) ctx.moveTo(xOf(i), yOf(p.v)); else ctx.lineTo(xOf(i), yOf(p.v)); });
+    ctx.lineTo(xOf(data.length - 1), padT + plotH);
+    ctx.lineTo(xOf(0), padT + plotH);
+    ctx.closePath();
+    ctx.fillStyle = grad; ctx.fill();
+
+    ctx.beginPath();
+    data.forEach((p, i) => { if (i === 0) ctx.moveTo(xOf(i), yOf(p.v)); else ctx.lineTo(xOf(i), yOf(p.v)); });
+    ctx.strokeStyle = mainCol; ctx.lineWidth = 2.2; ctx.lineJoin = "round"; ctx.stroke();
+
+    // Live dot on right edge
+    const lx = xOf(data.length - 1), ly = yOf(closeV);
+    ctx.fillStyle = mainCol; ctx.globalAlpha = 0.25;
+    ctx.beginPath(); ctx.arc(lx, ly, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(lx, ly, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Live price dashed horizontal line + pinned pill on right Y axis
+  const yLast = yOf(closeV);
+  ctx.save();
+  ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = mainCol; ctx.globalAlpha = 0.55;
+  ctx.beginPath(); ctx.moveTo(padL, yLast); ctx.lineTo(padL + plotW, yLast); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = mainCol;
+  ctx.fillRect(padL + plotW, Math.max(padT - 8, Math.min(padT + plotH - 9, yLast - 9)), axisW - 2, 17);
+  ctx.fillStyle = "#080809"; ctx.font = "700 9.5px 'IBM Plex Mono', monospace"; ctx.textAlign = "left";
+  ctx.fillText(Math.round(closeV).toLocaleString("en-US"), padL + plotW + 5, Math.max(padT + 4, Math.min(padT + plotH + 3, yLast + 3)));
+
+  // Hover crosshair (subs chart only)
+  const tip = tipId ? document.getElementById(tipId) : null;
+  if (isSubs && tvHoverIdx >= 0 && tvHoverIdx < data.length) {
+    const it = data[tvHoverIdx];
+    const hx = xOf(tvHoverIdx);
+    const hv = isCandles ? it.c : it.v;
+    const hy = yOf(hv);
+    ctx.save();
+    ctx.setLineDash([2, 2]); ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + plotH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, hy); ctx.lineTo(padL + plotW, hy); ctx.stroke();
+    ctx.restore();
+    if (tip) {
+      const tm = new Date(it.t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const dl = (hv - openV);
+      tip.textContent = `${tm} · ${Math.round(hv).toLocaleString("en-US")} (${dl>=0?"+":""}${Math.round(dl).toLocaleString("en-US")})`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(W - 180, Math.max(8, hx + 10)) + "px";
+      tip.style.top = Math.max(6, hy - 28) + "px";
+    }
+  } else if (tip) {
+    tip.style.display = "none";
+  }
+
+  // Update header OHLC strip for main subs chart
+  if (isSubs) {
+    tvLastPts = data;
+    const oEl = document.getElementById("tvOhlc");
+    const pEl = document.getElementById("tvLivePrice");
+    const dEl = document.getElementById("tvLiveDelta");
+    const pct = openV > 0 ? (net / openV * 100) : 0;
+    const hiV = Math.max(...vals), loV = Math.min(...vals);
+    if (pEl) { pEl.textContent = Math.round(closeV).toLocaleString("en-US"); pEl.style.color = mainCol; }
+    if (dEl) { dEl.textContent = `${net>0?"▲ +":(net<0?"▼ ":"")}${Math.round(net).toLocaleString("en-US")} (${pct>=0?"+":""}${pct.toFixed(3)}%)`; dEl.style.color = mainCol; }
+    if (oEl) oEl.textContent = `O ${Math.round(openV).toLocaleString("en-US")} · H ${Math.round(hiV).toLocaleString("en-US")} · L ${Math.round(loV).toLocaleString("en-US")} · C ${Math.round(closeV).toLocaleString("en-US")} · ${pts.length} pts`;
+  }
+}
+
+function drawTradingSubs(subs) {
+  if (!subs) return;
+  tvLastSubs = subs;
+  const pts = filterTvPoints(subs.history, "count");
+  drawTradingCanvas("subsChartCanvas", "subsTip", pts, tvMode, true);
+  const lPts = filterTvPoints(subs.history, "likes");
+  drawTradingCanvas("likesChartCanvas", null, lPts, "area", false);
+}
+
+(function bindTvHover() {
+  const attach = () => {
+    const cv = document.getElementById("subsChartCanvas");
+    if (!cv || cv._bound) return;
+    cv._bound = true;
+    const move = e => {
+      if (!tvLastPts.length) return;
+      const rect = cv.getBoundingClientRect();
+      const cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
+      const plotW = Math.max(10, rect.width - 82);
+      const frac = Math.max(0, Math.min(1, (cx - 8) / plotW));
+      tvHoverIdx = Math.round(frac * (tvLastPts.length - 1));
+      drawTradingCanvas("subsChartCanvas", "subsTip", filterTvPoints((tvLastSubs||{}).history, "count"), tvMode, true);
+    };
+    const leave = () => {
+      tvHoverIdx = -1;
+      drawTradingCanvas("subsChartCanvas", "subsTip", filterTvPoints((tvLastSubs||{}).history, "count"), tvMode, true);
+    };
+    cv.addEventListener("mousemove", move);
+    cv.addEventListener("touchmove", move, { passive: true });
+    cv.addEventListener("mouseleave", leave);
+    cv.addEventListener("touchend", leave);
+  };
+  document.addEventListener("DOMContentLoaded", attach);
+  setTimeout(attach, 300);
+  window.addEventListener("resize", () => { if (tvLastSubs) drawTradingSubs(tvLastSubs); });
+})();
 
 function render(d) {
   lastData = d;
@@ -3864,10 +4126,9 @@ function render(d) {
   document.getElementById("audMarathon").textContent = subs.marathon_hours
     ? `Día ${subs.marathon_day} · ${subs.marathon_hours}h continuas · ${up.gap_count_24h||0} corte(s)`
     : `${up.gap_count_24h||0} corte(s) >60s en 24h`;
-  document.getElementById("subsChart").innerHTML = renderLineChart(subs.history, "count", "#e10600", "Acumulando muestras de suscriptores (c/25s)...");
-  document.getElementById("likesChart").innerHTML = renderLineChart(subs.history, "likes", "#d4d4d8", "Acumulando muestras de likes del directo...");
   document.getElementById("miniGauge").innerHTML = renderSubsGauge(subs, true);
   document.getElementById("bigGauge").innerHTML = renderSubsGauge(subs, false);
+  drawTradingSubs(subs);
   const gSpan = subs.delta_24h_span_hours != null ? Number(subs.delta_24h_span_hours) : null;
   document.getElementById("gaugeSpanLabel").textContent = gSpan == null ? "Sesión actual" : (gSpan >= 23 ? "Ventana 24h completa" : `Acumulado ${gSpan >= 1 ? gSpan.toFixed(1) + "h" : Math.max(1, Math.round(gSpan * 60)) + "m"}`);
   document.getElementById("gaugeFoot").textContent = subs.max_24h != null
@@ -4155,6 +4416,7 @@ function updateSubsUI(subs) {
   if (mg) mg.innerHTML = renderSubsGauge(subs, true);
   const bg = document.getElementById("bigGauge");
   if (bg) bg.innerHTML = renderSubsGauge(subs, false);
+  if (currentView === "audience") drawTradingSubs(subs);
 }
 
 async function refresh() {

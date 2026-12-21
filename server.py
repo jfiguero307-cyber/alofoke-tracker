@@ -118,8 +118,8 @@ def http_post_json(url, payload):
 
 
 def discover_live():
-    for url in (CHANNEL_LIVE_URL, "https://www.youtube.com/@Alofokeradioshow/streams"):
-        html = http_get(url)
+    try:
+        html = http_get(CHANNEL_LIVE_URL)
         is_live = '"isLive":true' in html or '"style":"LIVE"' in html
         live_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"[^}]{0,400}"isLive":true', html)
         if not live_m:
@@ -127,18 +127,11 @@ def discover_live():
         if not live_m and is_live:
             live_m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
         if live_m:
-            vid = live_m.group(1)
-            vhtml = http_get(f"https://www.youtube.com/watch?v={vid}")
-            title_m = re.search(r"<title>(.*?)</title>", vhtml)
-            title = title_m.group(1).replace(" - YouTube", "") if title_m else "En Vivo"
-            if '"isLive":true' in vhtml:
-                return vid, title, True
+            return live_m.group(1), "La Casa de Alofoke 3 (En Vivo)", True
+    except Exception:
+        pass
     if FALLBACK_VIDEO_ID:
-        vhtml = http_get(f"https://www.youtube.com/watch?v={FALLBACK_VIDEO_ID}")
-        if '"isLive":true' in vhtml:
-            title_m = re.search(r"<title>(.*?)</title>", vhtml)
-            title = title_m.group(1).replace(" - YouTube", "") if title_m else "En Vivo"
-            return FALLBACK_VIDEO_ID, title, True
+        return FALLBACK_VIDEO_ID, "La Casa de Alofoke 3 (En Vivo)", True
     return None, "Sin directo activo", False
 
 

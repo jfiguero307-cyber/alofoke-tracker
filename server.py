@@ -9,15 +9,25 @@ import socketserver
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 
 CHANNEL_LIVE_URL = os.environ.get("YT_LIVE_URL", "https://www.youtube.com/@Alofokeradioshow/live")
 FALLBACK_VIDEO_ID = os.environ.get("YT_VIDEO_ID", "Dxi1CRQMQZo")
+OFFICIAL_TABLAS_URL = os.environ.get("OFFICIAL_TABLAS_URL", "https://miraquienva.com/tablas/")
 PORT = int(os.environ.get("PORT", "8080"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 LOG_FILE = os.path.join(DATA_DIR, "superchats.jsonl")
 SEED_FILE = os.path.join(BASE_DIR, "seed_superchats.jsonl")
+
+# Optional external integrations via env vars (no secrets in repo)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+ALERT_MIN_USD = float(os.environ.get("ALERT_MIN_USD", "50"))
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -106,7 +116,7 @@ PARTICIPANTS = [
         ["montesquieu", "carlos", "saltamontes"],
         ["teamsaltamontes", "teamsalt", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
     ),
-    # --- Participantes eliminados / fuera de la casa (10) ---
+    # Eliminated / outside (10)
     (
         "Supremo",
         ["supremo", "pinguinos", "pinguino", "principedehonduras"],
@@ -160,22 +170,14 @@ PARTICIPANTS = [
 ]
 
 ELIMINATED_NAMES = {
-    "Supremo",
-    "Elsa Oseguera",
-    "Rony Alca",
-    "Salma Flores",
-    "Monchy Cadena",
-    "Ely La Bella",
-    "Luis Vergel",
-    "Kimberlyn Navarro",
-    "Las Ocurrencias de Victor",
-    "Las Mellas 3030",
+    "Supremo", "Elsa Oseguera", "Rony Alca", "Salma Flores", "Monchy Cadena",
+    "Ely La Bella", "Luis Vergel", "Kimberlyn Navarro", "Las Ocurrencias de Victor", "Las Mellas 3030",
 }
 
 PARTICIPANT_NAMES = [p[0] for p in PARTICIPANTS]
 
 ALOFOKE_TARGET_RE = re.compile(
-    r"(?<![a-z0-9])(?:alofoke|alofoque|foke|foqu?e|santiago(?:\s+matias)?|matias|el\s+jefe|la\s+produccion|produccion)(?![a-z0-9])"
+    r"(?<![a-z0-9])(?:alofoke|alofoque|foke|foque|santiago(?:\s+matias)?|matias|el\s+jefe|la\s+produccion|produccion)(?![a-z0-9])"
 )
 ALOFOKE_INSULT_PATTERNS = [
     ("ladron", r"\bladron(?:es|a)?\b"),
@@ -206,7 +208,7 @@ ALOFOKE_INSULT_PATTERNS = [
     ("sucio", r"\b(?:suci[oa]|juega\s+sucio|jugando\s+sucio)\b"),
     ("jugo mal", r"\bjug(?:o|a|ando)\s+mal\b"),
     ("asqueroso/asco", r"\b(?:asqueros[oa]s?|das?\s+asco)\b"),
-    ("farsa/circo/tongo", r"\b(?:farsa|tongo|arreglad[oa]|amañad[oa])\b"),
+    ("farsa/circo/tongo", r"\b(?:farsa|tongo|arreglad[oa]|amanad[oa])\b"),
     ("abusador/abuso", r"\babus(?:o|ador(?:es)?)\b"),
     ("sinverguenza", r"\bsin\s*verguenz(?:a|as)\b"),
     ("traidor", r"\btraidor(?:es|a)?\b"),
@@ -234,6 +236,17 @@ FX_STATE = {
     "last_fetch_ts": 0.0,
 }
 
+OFFICIAL_LOCK = threading.Lock()
+OFFICIAL_STATE = {
+    "cut_title": None,
+    "cut_id": None,
+    "fetched_at": None,
+    "last_fetch_ts": 0.0,
+    "error": None,
+    "points": {},   # participant -> {"pts": int, "delta": int|None, "rank": int}
+    "total_pts": 0,
+}
+
 STATE_LOCK = threading.Lock()
 STATE = {
     "video_id": None,
@@ -243,12 +256,25 @@ STATE = {
     "last_error": None,
     "total_chat_actions": 0,
     "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    "stream_history": [],
     "superchats": [],
     "seen_ids": set(),
     "seen_chat_ids": set(),
+    "seen_member_ids": set(),
     "alofoke_insults_chat": 0,
     "alofoke_insults_sc": 0,
     "alofoke_insults_recent": [],
+    "chat_mentions": {name: {"total": 0, "support": 0, "negative": 0} for name in PARTICIPANT_NAMES},
+    "total_chat_mentions": 0,
+    "memberships_total": 0,
+    "gifted_memberships_total": 0,
+    "memberships_recent": [],
+    "spikes": [],
+    "last_spike_key": {},
+    "last_leader": None,
+    "supabase_loaded": False,
+    "supabase_last_error": None,
+    "alerts_sent": 0,
 }
 
 
@@ -257,6 +283,27 @@ def strip_accents(text):
         return ""
     norm = unicodedata.normalize("NFD", text)
     return "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
+
+
+def http_get(url, extra_headers=None):
+    hdrs = dict(HEADERS)
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def http_post_json(url, payload, extra_headers=None):
+    hdrs = dict(HEADERS)
+    hdrs["Content-Type"] = "application/json"
+    if extra_headers:
+        hdrs.update(extra_headers)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
 
 
 def parse_amount(amount_str):
@@ -326,8 +373,7 @@ def refresh_fx_rates(force=False):
     ]
     for src_name, url, kind in sources:
         try:
-            raw = http_get(url)
-            data = json.loads(raw)
+            data = json.loads(http_get(url))
             parsed = {}
             updated = None
             if kind == "erapi" and data.get("result") == "success" and isinstance(data.get("rates"), dict):
@@ -347,7 +393,7 @@ def refresh_fx_rates(force=False):
         except Exception:
             continue
     with FX_LOCK:
-        FX_STATE["last_fetch_ts"] = now - 3300  # retry in 5 min if all failed
+        FX_STATE["last_fetch_ts"] = now - 3300
 
 
 def convert_to_usd(amount_val, currency):
@@ -359,10 +405,98 @@ def convert_to_usd(amount_val, currency):
     with FX_LOCK:
         rate_per_usd = FX_STATE["rates"].get(curr)
     if rate_per_usd and rate_per_usd > 0:
-        usd_val = round(float(amount_val) / float(rate_per_usd), 2)
-        rate_to_usd = round(1.0 / float(rate_per_usd), 6)
-        return usd_val, rate_to_usd
+        return round(float(amount_val) / float(rate_per_usd), 2), round(1.0 / float(rate_per_usd), 6)
     return 0.0, 0.0
+
+
+def _map_official_name(raw):
+    clean = strip_accents(raw.lower()).strip()
+    mapping = {
+        "edward cruz": "Edward Cruz",
+        "pouzi": "Pouzi", "pouzii": "Pouzi",
+        "bororo": "Bororo",
+        "valu valcarcel": "Valu Valcarcel", "vanessa valcarcel": "Valu Valcarcel",
+        "placi oficial": "Placi", "placi": "Placi",
+        "davis flow": "Davis Flow",
+        "kerry kambell": "Kerry Kambell",
+        "hector poncelas": "Hector Poncelas",
+        "alondra carvajal": "Alondra Carvajal",
+        "andrea valdiri": "Andrea Valdiri", "andrea valdiris": "Andrea Valdiri",
+        "nesi pr": "Nesi PR", "nesi": "Nesi PR",
+        "genesis escorihuela": "Genesis Escorihuela",
+        "serpiente venenosa": "Serpiente Venenosa",
+        "masha": "Masha", "la masha": "Masha",
+        "manuel conet": "Manuel Conet",
+        "carlos montesquieu": "Carlos Montesquieu",
+        "supremo": "Supremo",
+        "elsa oseguera": "Elsa Oseguera",
+        "rony alca": "Rony Alca",
+        "salma flores": "Salma Flores",
+        "monchy cadena": "Monchy Cadena",
+        "ely la bella": "Ely La Bella",
+        "luis vergel": "Luis Vergel",
+        "kimberlyn navarro": "Kimberlyn Navarro",
+        "victor baujour": "Las Ocurrencias de Victor",
+        "las ocurrencias de victor": "Las Ocurrencias de Victor",
+        "las mellas": "Las Mellas 3030", "las mellas 3030": "Las Mellas 3030",
+    }
+    return mapping.get(clean)
+
+
+def refresh_official_cut(force=False):
+    now = time.time()
+    with OFFICIAL_LOCK:
+        if not force and (now - OFFICIAL_STATE["last_fetch_ts"]) < 1800 and OFFICIAL_STATE["cut_id"]:
+            return
+    try:
+        html = http_get(OFFICIAL_TABLAS_URL)
+        panels = re.findall(r'<article class="tb-panel" id="([^"]+)"[^>]*>(.*?)</article>', html, re.S)
+        if not panels:
+            raise ValueError("No se encontraron cortes en miraquienva.com/tablas/")
+        cut_id, body = panels[-1]
+        t_m = re.search(r'<h2><span data-nosnippet>(.*?)</span></h2>', body)
+        cut_title = t_m.group(1).strip() if t_m else cut_id
+        rows = re.findall(r'<tr class="pt-row"[^>]*>(.*?)</tr>', body, re.S)
+        pts_map = {}
+        total_pts = 0
+        for rb in rows:
+            rank_m = re.search(r'<span class="pt-rank">([^<]+)</span>', rb)
+            name_m = re.search(r'<span class="pt-name">([^<]+)</span>', rb)
+            total_m = re.search(r'<span class="pt-total">(.*?)</span>\s*</td>', rb, re.S)
+            delta_m = re.search(r'<span class="pt-delta">([^<]+)</span>', rb)
+            if not name_m or not total_m:
+                continue
+            raw_name = re.sub(r"&[a-z#0-9]+;", "", name_m.group(1)).strip()
+            mapped = _map_official_name(raw_name) or _map_official_name(
+                name_m.group(1).replace("&aacute;", "a").replace("&eacute;", "e").replace("&iacute;", "i").replace("&oacute;", "o").replace("&uacute;", "u").replace("&quot;", "")
+            )
+            if not mapped:
+                continue
+            clean_tot = re.sub(r'<span class="tb-trend.*?</span>', "", total_m.group(1), flags=re.S)
+            clean_tot = re.sub(r'<span class="pt-delta">.*?</span>', "", clean_tot, flags=re.S)
+            clean_tot = re.sub(r"<[^>]+>", "", clean_tot).strip()
+            digits = re.sub(r"[^\d]", "", clean_tot)
+            pts = int(digits) if digits else 0
+            delta = None
+            if delta_m:
+                dd = re.sub(r"[^\d\-]", "", delta_m.group(1))
+                if dd:
+                    delta = int(dd)
+            rank_num = int(re.sub(r"[^\d]", "", rank_m.group(1))) if rank_m and re.search(r"\d", rank_m.group(1)) else 0
+            pts_map[mapped] = {"pts": pts, "delta": delta, "rank": rank_num}
+            total_pts += pts
+        with OFFICIAL_LOCK:
+            OFFICIAL_STATE["cut_title"] = cut_title
+            OFFICIAL_STATE["cut_id"] = cut_id
+            OFFICIAL_STATE["fetched_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            OFFICIAL_STATE["last_fetch_ts"] = now
+            OFFICIAL_STATE["error"] = None
+            OFFICIAL_STATE["points"] = pts_map
+            OFFICIAL_STATE["total_pts"] = total_pts
+    except Exception as exc:
+        with OFFICIAL_LOCK:
+            OFFICIAL_STATE["error"] = str(exc)
+            OFFICIAL_STATE["last_fetch_ts"] = now - 1500
 
 
 def classify_participant(message):
@@ -373,7 +507,7 @@ def classify_participant(message):
     spaced = re.sub(r"[^a-z0-9]+", " ", low)
     compact = re.sub(r"[^a-z0-9]", "", low)
 
-    # Pass 1a: Explicit #Team<name> or "team <name>" (highest intent priority)
+    # Pass 1a: Explicit #Team<name> or "team <name>"
     team_hits = []
     for name, word_kws, tag_kws in PARTICIPANTS:
         earliest = 10**9
@@ -397,13 +531,12 @@ def classify_participant(message):
         team_hits.sort(key=lambda x: x[0])
         return team_hits[0][1], "team"
 
-    # Pass 1b: Explicit positive support phrases (excluding attacks/negations)
+    # Pass 1b: Positive support phrases
     support_hits = []
     for name, word_kws, _ in PARTICIPANTS:
         earliest = 10**9
         for kw in word_kws:
             kw_re = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
-            # e.g. "para valu", "arriba pouzi", "apoyo total para valu", "firme con edward", "fuerza bororo"
             pat = r"(?:(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|firme\s+con|fuerza|dale|gana|vamos\s+(?:con|arriba))\s+)" + kw_re
             for m in re.finditer(pat, spaced):
                 ctx_before = spaced[max(0, m.start() - 28):m.start()]
@@ -417,7 +550,7 @@ def classify_participant(message):
         support_hits.sort(key=lambda x: x[0])
         return support_hits[0][1], "apoyo"
 
-    # Pass 2: General mentions with negative-context filtering and anti-gossip multi-mention guard
+    # Pass 2: General mentions with negative-context filtering and multi-mention guard
     mentioned = {}
     negated = set()
     for name, word_kws, _ in PARTICIPANTS:
@@ -443,13 +576,10 @@ def classify_participant(message):
             mentioned[name] = min(p[0] for p in positions)
 
     if len(mentioned) == 0:
-        if negated:
-            return "Sin asignar", "negativo"
-        return "Sin asignar", "sin_nombre"
+        return ("Sin asignar", "negativo") if negated else ("Sin asignar", "sin_nombre")
     if len(mentioned) >= 2:
         return "Sin asignar", "multi_mencion"
-    only_name = next(iter(mentioned.keys()))
-    return only_name, "mencion_unica"
+    return next(iter(mentioned.keys())), "mencion_unica"
 
 
 def detect_alofoke_insult(message):
@@ -471,19 +601,89 @@ def record_insult(source, author, message, term, timestamp=None):
     else:
         STATE["alofoke_insults_chat"] += 1
     STATE["alofoke_insults_recent"].append({
-        "timestamp": ts,
-        "source": source,
-        "author": author or "Anónimo",
-        "term": term,
-        "message": message,
+        "timestamp": ts, "source": source, "author": author or "Anónimo", "term": term, "message": message,
     })
     if len(STATE["alofoke_insults_recent"]) > 60:
         STATE["alofoke_insults_recent"] = STATE["alofoke_insults_recent"][-60:]
 
 
-def match_participant(message):
-    name, _ = classify_participant(message)
-    return name
+def send_alert_async(text):
+    if not (DISCORD_WEBHOOK_URL or (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)):
+        return
+    def _send():
+        try:
+            if DISCORD_WEBHOOK_URL:
+                http_post_json(DISCORD_WEBHOOK_URL, {"content": text[:1900]})
+            if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+                url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+                http_post_json(url, {"chat_id": TELEGRAM_CHAT_ID, "text": text[:3900]})
+            with STATE_LOCK:
+                STATE["alerts_sent"] += 1
+        except Exception:
+            pass
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def supabase_load():
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        return
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/superchats?select=*&order=timestamp.asc&limit=5000"
+        hdrs = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+        rows = json.loads(http_get(url, extra_headers=hdrs))
+        with STATE_LOCK:
+            for item in rows:
+                _ingest_item(item)
+            STATE["supabase_loaded"] = True
+            STATE["supabase_last_error"] = None
+    except Exception as exc:
+        with STATE_LOCK:
+            STATE["supabase_last_error"] = str(exc)
+
+
+def supabase_save_async(item):
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        return
+    def _save():
+        try:
+            url = f"{SUPABASE_URL}/rest/v1/superchats"
+            hdrs = {
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {SUPABASE_KEY}",
+                "Prefer": "resolution=ignore-duplicates,return=minimal",
+            }
+            payload = {k: item.get(k) for k in ("id", "timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "participant", "match_reason", "message")}
+            http_post_json(url, payload, extra_headers=hdrs)
+        except Exception as exc:
+            with STATE_LOCK:
+                STATE["supabase_last_error"] = str(exc)
+    threading.Thread(target=_save, daemon=True).start()
+
+
+def _parse_ts(ts_str):
+    try:
+        return datetime.datetime.strptime(ts_str.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except Exception:
+        return time.time()
+
+
+def _ingest_item(item):
+    sid = item.get("id")
+    if not sid or sid in STATE["seen_ids"]:
+        return False
+    val, curr = parse_amount(item.get("amount_text", ""))
+    if val > 0:
+        item["amount_val"] = val
+        item["currency"] = curr
+    p_name, p_reason = classify_participant(item.get("message", ""))
+    item["participant"] = p_name
+    item["match_reason"] = p_reason
+    STATE["seen_ids"].add(sid)
+    STATE["superchats"].append(item)
+    ins_term = detect_alofoke_insult(item.get("message", ""))
+    if ins_term:
+        record_insult("SuperChat", item.get("author", ""), item.get("message", ""), ins_term, item.get("timestamp"))
+    return True
 
 
 def _load_jsonl(path):
@@ -495,22 +695,7 @@ def _load_jsonl(path):
             if not line:
                 continue
             try:
-                item = json.loads(line)
-                sid = item.get("id")
-                if not sid or sid in STATE["seen_ids"]:
-                    continue
-                val, curr = parse_amount(item.get("amount_text", ""))
-                if val > 0:
-                    item["amount_val"] = val
-                    item["currency"] = curr
-                p_name, p_reason = classify_participant(item.get("message", ""))
-                item["participant"] = p_name
-                item["match_reason"] = p_reason
-                STATE["seen_ids"].add(sid)
-                STATE["superchats"].append(item)
-                ins_term = detect_alofoke_insult(item.get("message", ""))
-                if ins_term:
-                    record_insult("SuperChat", item.get("author", ""), item.get("message", ""), ins_term, item.get("timestamp"))
+                _ingest_item(json.loads(line))
             except json.JSONDecodeError:
                 pass
 
@@ -520,25 +705,94 @@ def load_existing():
     with STATE_LOCK:
         _load_jsonl(SEED_FILE)
         _load_jsonl(LOG_FILE)
+    supabase_load()
+    # Record initial leader without firing historical alerts
+    st = build_stats()
+    if st["leaderboard"] and st["leaderboard"][0]["usd"] > 0:
+        with STATE_LOCK:
+            STATE["last_leader"] = st["leaderboard"][0]["participant"]
 
 
 def append_superchat(item):
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    supabase_save_async(item)
 
 
-def http_get(url):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def check_live_alerts_and_spikes(entry, usd_eq):
+    now_ts = _parse_ts(entry["timestamp"])
+    p = entry["participant"]
+    author = entry["author"]
 
+    # Large Super Chat alert
+    if usd_eq >= ALERT_MIN_USD:
+        send_alert_async(
+            f"[SC GRANDE] {entry['amount_text']} (≈${usd_eq:.2f} USD)\n"
+            f"De: {author} -> {p}\n"
+            f"Msg: {entry['message'][:220]}"
+        )
 
-def http_post_json(url, payload):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={**HEADERS, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    # 5-minute rolling spike detection for this participant
+    with STATE_LOCK:
+        cutoff = now_ts - 300
+        recent_p = [
+            s for s in STATE["superchats"]
+            if s.get("participant") == p and _parse_ts(s.get("timestamp", "")) >= cutoff
+        ]
+        sum_usd = 0.0
+        by_auth = {}
+        for s in recent_p:
+            eq, _ = convert_to_usd(s.get("amount_val", 0), s.get("currency", "USD"))
+            sum_usd += eq
+            by_auth[s.get("author", "Anónimo")] = by_auth.get(s.get("author", "Anónimo"), 0) + 1
+        max_same_auth = max(by_auth.values()) if by_auth else 0
+        trigger = None
+        if p != "Sin asignar" and sum_usd >= 50 and len(recent_p) >= 2:
+            trigger = f"${sum_usd:.2f} en 5 min ({len(recent_p)} SC)"
+        elif p != "Sin asignar" and max_same_auth >= 4:
+            top_a = max(by_auth, key=by_auth.get)
+            trigger = f"{max_same_auth} SC seguidos de {top_a} en 5 min"
+
+        if trigger:
+            last_t = STATE["last_spike_key"].get(p, 0)
+            if (now_ts - last_t) > 300:
+                STATE["last_spike_key"][p] = now_ts
+                spike_obj = {
+                    "timestamp": entry["timestamp"],
+                    "participant": p,
+                    "usd_5m": round(sum_usd, 2),
+                    "count_5m": len(recent_p),
+                    "reason": trigger,
+                }
+                STATE["spikes"].append(spike_obj)
+                if len(STATE["spikes"]) > 40:
+                    STATE["spikes"] = STATE["spikes"][-40:]
+                send_alert_async(f"[PICO DETECTADO] {p}: {trigger}")
+
+        # Leader change / OUT overtaking alert
+        totals = {}
+        for s in STATE["superchats"]:
+            pn = s.get("participant", "Sin asignar")
+            if pn == "Sin asignar":
+                continue
+            eq, _ = convert_to_usd(s.get("amount_val", 0), s.get("currency", "USD"))
+            totals[pn] = round(totals.get(pn, 0.0) + eq, 2)
+        if totals:
+            new_leader = max(totals, key=totals.get)
+            prev_leader = STATE["last_leader"]
+            if prev_leader and new_leader != prev_leader and totals[new_leader] > 0:
+                STATE["last_leader"] = new_leader
+                send_alert_async(f"[CAMBIO DE LÍDER] {new_leader} (${totals[new_leader]:.2f}) superó a {prev_leader}!")
+            elif not prev_leader:
+                STATE["last_leader"] = new_leader
+
+            # Eliminated (OUT) surpassing an active participant
+            if p in ELIMINATED_NAMES:
+                active_below = [k for k, v in totals.items() if k not in ELIMINATED_NAMES and v < totals[p]]
+                if active_below and (now_ts - STATE["last_spike_key"].get(f"out_{p}", 0)) > 1800:
+                    STATE["last_spike_key"][f"out_{p}"] = now_ts
+                    send_alert_async(f"[ELIMINADO ARRIBA] {p} (OUT) lleva ${totals[p]:.2f} USD y supera a {len(active_below)} activo(s).")
 
 
 def discover_live():
@@ -569,14 +823,36 @@ def get_chat_init(video_id):
     return key_m.group(1), (ver_m.group(1) if ver_m else "2.20261217.11.00"), cont_m.group(1)
 
 
+def _extract_runs_text(node):
+    if not node:
+        return ""
+    if "simpleText" in node:
+        return node["simpleText"]
+    if "runs" in node:
+        return "".join(r.get("text", "") for r in node["runs"])
+    return ""
+
+
 def tracker_loop():
     refresh_fx_rates(force=True)
+    refresh_official_cut(force=True)
     load_existing()
+    last_discover_ts = 0.0
+
     while True:
         try:
             refresh_fx_rates(force=False)
+            refresh_official_cut(force=False)
             vid, title, is_live = discover_live()
+            last_discover_ts = time.time()
             with STATE_LOCK:
+                if vid and STATE["video_id"] != vid:
+                    STATE["stream_history"].append({
+                        "video_id": vid,
+                        "detected_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    })
+                    if len(STATE["stream_history"]) > 20:
+                        STATE["stream_history"] = STATE["stream_history"][-20:]
                 STATE["video_id"] = vid
                 STATE["title"] = title
                 STATE["is_live"] = is_live
@@ -593,8 +869,17 @@ def tracker_loop():
                 time.sleep(20)
                 continue
 
-            consecutive_errors = 0
-            while consecutive_errors < 5:
+            while True:
+                # Periodically check if channel switched to a new stream (e.g. Día 28 -> Día 29)
+                if (time.time() - last_discover_ts) > 240:
+                    last_discover_ts = time.time()
+                    new_vid, _, new_live = discover_live()
+                    if new_live and new_vid and new_vid != vid:
+                        break
+
+                refresh_fx_rates(force=False)
+                refresh_official_cut(force=False)
+
                 payload = {
                     "context": {"client": {"clientName": "WEB", "clientVersion": client_ver}},
                     "continuation": cont,
@@ -610,10 +895,10 @@ def tracker_loop():
                     STATE["last_poll"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                     STATE["total_chat_actions"] += len(actions)
 
-                refresh_fx_rates(force=False)
                 for act in actions:
                     item = act.get("addChatItemAction", {}).get("item", {})
-                    # Check normal live chat messages for insults/criticism towards Alofoke
+
+                    # 1. Normal live chat -> organic mentions + Alofoke insult counter
                     txt_r = item.get("liveChatTextMessageRenderer")
                     if txt_r:
                         cid = txt_r.get("id")
@@ -622,17 +907,60 @@ def tracker_loop():
                                 is_new_chat = cid not in STATE["seen_chat_ids"]
                                 if is_new_chat:
                                     STATE["seen_chat_ids"].add(cid)
-                                    if len(STATE["seen_chat_ids"]) > 15000:
+                                    if len(STATE["seen_chat_ids"]) > 20000:
                                         STATE["seen_chat_ids"].clear()
                             if is_new_chat:
-                                c_msg = "".join(run.get("text", "") for run in txt_r.get("message", {}).get("runs", []))
+                                c_msg = _extract_runs_text(txt_r.get("message"))
+                                c_author = txt_r.get("authorName", {}).get("simpleText", "Anónimo")
                                 ins_term = detect_alofoke_insult(c_msg)
-                                if ins_term:
-                                    c_author = txt_r.get("authorName", {}).get("simpleText", "Anónimo")
-                                    with STATE_LOCK:
+                                cp, creason = classify_participant(c_msg)
+                                with STATE_LOCK:
+                                    if ins_term:
                                         record_insult("Chat", c_author, c_msg, ins_term)
+                                    if cp in STATE["chat_mentions"]:
+                                        STATE["chat_mentions"][cp]["total"] += 1
+                                        STATE["total_chat_mentions"] += 1
+                                        if creason in ("team", "apoyo"):
+                                            STATE["chat_mentions"][cp]["support"] += 1
+                                    elif creason == "negativo":
+                                        pass
                         continue
 
+                    # 2. Memberships & gifted memberships
+                    mem_r = item.get("liveChatMembershipItemRenderer")
+                    gift_r = item.get("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer")
+                    if mem_r or gift_r:
+                        mr = mem_r or gift_r
+                        mid = mr.get("id")
+                        if mid:
+                            with STATE_LOCK:
+                                if mid in STATE["seen_member_ids"]:
+                                    continue
+                                STATE["seen_member_ids"].add(mid)
+                                if gift_r:
+                                    hdr = gift_r.get("header", {}).get("liveChatSponsorshipsHeaderRenderer", {})
+                                    m_author = _extract_runs_text(hdr.get("authorName")) or "Anónimo"
+                                    m_text = _extract_runs_text(hdr.get("primaryText")) or "Regaló membresías"
+                                    cnt_m = re.search(r"(\d+)", m_text)
+                                    gift_cnt = int(cnt_m.group(1)) if cnt_m else 1
+                                    STATE["gifted_memberships_total"] += gift_cnt
+                                    m_type = "Regalo"
+                                else:
+                                    m_author = _extract_runs_text(mem_r.get("authorName")) or "Anónimo"
+                                    m_text = _extract_runs_text(mem_r.get("headerSubtext")) or _extract_runs_text(mem_r.get("message")) or "Nueva membresía"
+                                    STATE["memberships_total"] += 1
+                                    m_type = "Membresía"
+                                STATE["memberships_recent"].append({
+                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                                    "type": m_type,
+                                    "author": m_author,
+                                    "text": m_text,
+                                })
+                                if len(STATE["memberships_recent"]) > 40:
+                                    STATE["memberships_recent"] = STATE["memberships_recent"][-40:]
+                        continue
+
+                    # 3. Super Chats & Super Stickers
                     r = item.get("liveChatPaidMessageRenderer")
                     sc_type = "SuperChat"
                     if not r:
@@ -640,7 +968,6 @@ def tracker_loop():
                         sc_type = "SuperSticker"
                     if not r:
                         continue
-
                     sid = r.get("id")
                     if not sid:
                         continue
@@ -650,9 +977,9 @@ def tracker_loop():
 
                     author = r.get("authorName", {}).get("simpleText", "Anónimo")
                     amt_text = r.get("purchaseAmountText", {}).get("simpleText", "$0")
-                    runs = r.get("message", {}).get("runs", [])
-                    msg = "".join(run.get("text", "") for run in runs)
+                    msg = _extract_runs_text(r.get("message"))
                     val, curr = parse_amount(amt_text)
+                    usd_eq, _ = convert_to_usd(val, curr)
                     participant, match_reason = classify_participant(msg)
 
                     entry = {
@@ -675,6 +1002,7 @@ def tracker_loop():
                         if ins_term:
                             record_insult("SuperChat", author, msg, ins_term, entry["timestamp"])
                     append_superchat(entry)
+                    check_live_alerts_and_spikes(entry, usd_eq)
 
                 next_cont = None
                 wait_ms = 3000
@@ -685,11 +1013,9 @@ def tracker_loop():
                     next_cont = c_data.get("continuation")
                     if c_data.get("timeoutMs"):
                         wait_ms = min(5000, max(1500, int(c_data["timeoutMs"])))
-
                 if not next_cont:
                     break
                 cont = next_cont
-                consecutive_errors = 0
                 time.sleep(wait_ms / 1000.0)
 
         except Exception as exc:
@@ -704,16 +1030,25 @@ def build_stats():
         fx_updated = FX_STATE["updated_at"]
         fx_rates_preview = {k: round(FX_STATE["rates"][k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP") if k in FX_STATE["rates"]}
 
+    with OFFICIAL_LOCK:
+        off_title = OFFICIAL_STATE["cut_title"]
+        off_fetched = OFFICIAL_STATE["fetched_at"]
+        off_err = OFFICIAL_STATE["error"]
+        off_pts = dict(OFFICIAL_STATE["points"])
+        off_total = OFFICIAL_STATE["total_pts"]
+
     with STATE_LOCK:
         scs = list(STATE["superchats"])
         totals_by_currency = {}
+        currency_usd_equiv = {}
         total_usd_equiv = 0.0
         unconverted = {}
+        hourly_map = {}
         by_participant = {
-            name: {"count": 0, "usd": 0.0, "other": {}, "donors": {}}
+            name: {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "donors": {}}
             for name in PARTICIPANT_NAMES
         }
-        unassigned = {"count": 0, "usd": 0.0, "other": {}, "donors": {}}
+        unassigned = {"count": 0, "usd": 0.0, "other": {}, "currencies": {}, "donors": {}}
         global_donors = {}
         enriched_recent = []
 
@@ -727,17 +1062,22 @@ def build_stats():
             reason = s.get("match_reason", "")
 
             totals_by_currency[c] = round(totals_by_currency.get(c, 0.0) + v, 2)
+            currency_usd_equiv[c] = round(currency_usd_equiv.get(c, 0.0) + usd_eq, 2)
             if usd_eq > 0 or c == "USD":
                 total_usd_equiv = round(total_usd_equiv + usd_eq, 2)
             else:
                 unconverted[c] = round(unconverted.get(c, 0.0) + v, 2)
 
+            hour_key = ts[:13] + ":00" if len(ts) >= 13 else "N/A"
+            hb = hourly_map.setdefault(hour_key, {"hour": hour_key, "usd": 0.0, "count": 0})
+            hb["usd"] = round(hb["usd"] + usd_eq, 2)
+            hb["count"] += 1
+
             bucket = by_participant[p] if p in by_participant else unassigned
             bucket["count"] += 1
-            if c == "USD":
-                bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
-            else:
-                bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
+            bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
+            bucket["currencies"][c] = round(bucket["currencies"].get(c, 0.0) + v, 2)
+            if c != "USD":
                 bucket["other"][c] = round(bucket["other"].get(c, 0.0) + v, 2)
 
             d = bucket["donors"].setdefault(author, {"count": 0, "usd": 0.0, "other": {}, "last_time": ts})
@@ -756,42 +1096,52 @@ def build_stats():
                 gd["other"][c] = round(gd["other"].get(c, 0.0) + v, 2)
 
             enriched_recent.append({
-                **s,
-                "usd_equiv": usd_eq,
-                "fx_rate_to_usd": fx_rate,
-                "match_reason": reason,
+                **s, "usd_equiv": usd_eq, "fx_rate_to_usd": fx_rate, "match_reason": reason,
             })
 
         def format_donors(dmap, limit=10):
             items = sorted(dmap.items(), key=lambda kv: (kv[1]["usd"], kv[1]["count"], kv[0].lower()), reverse=True)
             return [
-                {
-                    "author": author,
-                    "count": info["count"],
-                    "usd": info["usd"],
-                    "other": info["other"],
-                    "last_time": info["last_time"],
-                }
-                for author, info in items[:limit]
+                {"author": a, "count": info["count"], "usd": info["usd"], "other": info["other"], "last_time": info["last_time"]}
+                for a, info in items[:limit]
             ]
 
         total_usd_all = round(total_usd_equiv, 2)
+        total_mentions_all = max(STATE["total_chat_mentions"], 0)
         ranked = []
         for name, info in by_participant.items():
             donors_list = format_donors(info["donors"], limit=10)
+            top_d = donors_list[0] if donors_list else None
+            whale_pct = round((top_d["usd"] / info["usd"] * 100.0), 1) if (top_d and info["usd"] > 0) else 0.0
             share = round((info["usd"] / total_usd_all * 100.0), 1) if total_usd_all > 0 else 0.0
+            cm = STATE["chat_mentions"].get(name, {"total": 0, "support": 0, "negative": 0})
+            cm_share = round((cm["total"] / total_mentions_all * 100.0), 1) if total_mentions_all > 0 else 0.0
+            off_info = off_pts.get(name, {})
+            off_p = off_info.get("pts", 0)
+            off_share = round((off_p / off_total * 100.0), 1) if (off_total > 0 and off_p > 0) else 0.0
+
             ranked.append({
                 "participant": name,
                 "eliminated": name in ELIMINATED_NAMES,
                 "count": info["count"],
                 "usd": info["usd"],
                 "other": info["other"],
+                "currencies": info["currencies"],
                 "share_pct": share,
-                "top_donor": donors_list[0] if donors_list else None,
+                "unique_donors": len(info["donors"]),
+                "whale_pct": whale_pct,
+                "top_donor": top_d,
                 "top_donors": donors_list,
+                "chat_mentions": cm["total"],
+                "chat_support": cm["support"],
+                "chat_share_pct": cm_share,
+                "official_pts": off_p,
+                "official_delta": off_info.get("delta"),
+                "official_rank": off_info.get("rank"),
+                "official_share_pct": off_share,
             })
 
-        ranked.sort(key=lambda x: (-x["usd"], -x["count"], x["participant"]))
+        ranked.sort(key=lambda x: (-x["usd"], -x["count"], -x["chat_mentions"], x["participant"]))
 
         unassigned_donors = format_donors(unassigned["donors"], limit=10)
         unassigned_summary = {
@@ -818,6 +1168,21 @@ def build_stats():
                 "breakdown": [{"participant": k, "usd": v} for k, v in by_p_sorted],
             })
 
+        currency_breakdown = sorted(
+            [
+                {
+                    "currency": c,
+                    "original": totals_by_currency[c],
+                    "usd_equiv": currency_usd_equiv.get(c, 0.0),
+                    "share_pct": round(currency_usd_equiv.get(c, 0.0) / total_usd_all * 100.0, 1) if total_usd_all > 0 else 0.0,
+                }
+                for c in totals_by_currency
+            ],
+            key=lambda x: -x["usd_equiv"],
+        )
+
+        hourly_series = sorted(hourly_map.values(), key=lambda x: x["hour"])[-24:]
+
         return {
             "video_id": STATE["video_id"],
             "title": STATE["title"],
@@ -825,15 +1190,36 @@ def build_stats():
             "started_at": STATE["started_at"],
             "last_poll": STATE["last_poll"],
             "last_error": STATE["last_error"],
+            "stream_history": list(STATE["stream_history"]),
             "total_chat_actions": STATE["total_chat_actions"],
+            "total_chat_mentions": total_mentions_all,
             "total_superchats": len(scs),
             "total_usd_equiv": total_usd_all,
             "totals_by_currency": totals_by_currency,
+            "currency_breakdown": currency_breakdown,
             "unconverted_currencies": unconverted,
-            "fx": {
-                "source": fx_source,
-                "updated_at": fx_updated,
-                "rates_per_usd": fx_rates_preview,
+            "hourly_series": hourly_series,
+            "spikes": list(reversed(STATE["spikes"][-25:])),
+            "memberships": {
+                "total": STATE["memberships_total"],
+                "gifted": STATE["gifted_memberships_total"],
+                "recent": list(reversed(STATE["memberships_recent"][-25:])),
+            },
+            "official": {
+                "cut_title": off_title,
+                "fetched_at": off_fetched,
+                "total_pts": off_total,
+                "error": off_err,
+            },
+            "fx": {"source": fx_source, "updated_at": fx_updated, "rates_per_usd": fx_rates_preview},
+            "integrations": {
+                "supabase": bool(SUPABASE_URL and SUPABASE_KEY),
+                "supabase_loaded": STATE["supabase_loaded"],
+                "supabase_error": STATE["supabase_last_error"],
+                "telegram": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
+                "discord": bool(DISCORD_WEBHOOK_URL),
+                "alerts_sent": STATE["alerts_sent"],
+                "alert_min_usd": ALERT_MIN_USD,
             },
             "leaderboard": ranked,
             "unassigned": unassigned_summary,
@@ -860,18 +1246,9 @@ def build_csv():
         v = float(s.get("amount_val", 0.0))
         usd_eq, fx_rate = convert_to_usd(v, c)
         w.writerow([
-            s.get("timestamp", ""),
-            s.get("video_id", ""),
-            s.get("type", ""),
-            s.get("author", ""),
-            s.get("amount_text", ""),
-            s.get("amount_val", 0),
-            c,
-            fx_rate,
-            usd_eq,
-            s.get("participant", ""),
-            s.get("match_reason", ""),
-            s.get("message", ""),
+            s.get("timestamp", ""), s.get("video_id", ""), s.get("type", ""),
+            s.get("author", ""), s.get("amount_text", ""), s.get("amount_val", 0),
+            c, fx_rate, usd_eq, s.get("participant", ""), s.get("match_reason", ""), s.get("message", ""),
         ])
     return buf.getvalue().encode("utf-8")
 
@@ -909,381 +1286,95 @@ DASHBOARD_HTML = r"""<!doctype html>
     --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    background: var(--bg);
-    color: var(--ink);
-    font-family: var(--font-body);
-    -webkit-font-smoothing: antialiased;
-    overflow-x: clip;
-  }
+  html, body { background: var(--bg); color: var(--ink); font-family: var(--font-body); -webkit-font-smoothing: antialiased; overflow-x: clip; }
   body { min-height: 100vh; display: flex; flex-direction: column; }
   button, a, input { font-family: inherit; color: inherit; }
-  button:focus-visible, a:focus-visible, input:focus-visible, .p-row:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
+  button:focus-visible, a:focus-visible, input:focus-visible, .p-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-  /* Topbar */
   .topbar {
-    position: sticky;
-    top: 0;
-    z-index: 30;
-    border-bottom: 2px solid var(--accent);
-    background: var(--bg-deep);
-    padding: 0 24px;
-    height: 54px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    position: sticky; top: 0; z-index: 30;
+    border-bottom: 2px solid var(--accent); background: var(--bg-deep);
+    padding: 0 24px; height: 54px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
   .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .live-tag {
-    flex-shrink: 0;
-    background: var(--accent);
-    color: #fff;
-    font-family: var(--font-display);
-    font-weight: 800;
-    font-size: 13px;
-    letter-spacing: 0.08em;
-    padding: 3px 8px;
-    border-radius: 1px;
-    line-height: 1;
-    text-transform: uppercase;
-  }
+  .live-tag { flex-shrink: 0; background: var(--accent); color: #fff; font-family: var(--font-display); font-weight: 800; font-size: 13px; letter-spacing: 0.08em; padding: 3px 8px; border-radius: 1px; line-height: 1; text-transform: uppercase; }
   .live-tag.off { background: #3f3f46; color: #d4d4d8; }
-  .brand h1 {
-    font-family: var(--font-display);
-    font-weight: 800;
-    font-size: 25px;
-    letter-spacing: 0.02em;
-    line-height: 1;
-    text-transform: uppercase;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .brand .vid {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--muted);
-    padding-left: 12px;
-    border-left: 1px solid var(--rule);
-    white-space: nowrap;
-  }
-  .topbar-right {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-  }
-  .btn-csv {
-    border: 1px solid var(--rule);
-    background: var(--surface);
-    color: var(--ink-soft);
-    text-decoration: none;
-    padding: 5px 10px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    border-radius: 2px;
-    min-height: 30px;
-    display: inline-flex;
-    align-items: center;
-    white-space: nowrap;
-  }
+  .brand h1 { font-family: var(--font-display); font-weight: 800; font-size: 25px; letter-spacing: 0.02em; line-height: 1; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand .vid { font-family: var(--font-mono); font-size: 11px; color: var(--muted); padding-left: 12px; border-left: 1px solid var(--rule); white-space: nowrap; }
+  .topbar-right { display: flex; align-items: center; gap: 14px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .btn-csv { border: 1px solid var(--rule); background: var(--surface); color: var(--ink-soft); text-decoration: none; padding: 5px 10px; font-family: var(--font-mono); font-size: 11px; border-radius: 2px; min-height: 30px; display: inline-flex; align-items: center; white-space: nowrap; }
   .btn-csv:hover { border-color: var(--ink-soft); color: #fff; }
 
-  /* Summary Strip */
   .summary-strip {
     display: grid;
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 0.9fr);
-    border-bottom: 1px solid var(--rule);
-    background: var(--surface);
-    width: 100%;
+    border-bottom: 1px solid var(--rule); background: var(--surface); width: 100%;
   }
-  .sum-cell.sum-click { cursor: pointer; }
-  .sum-cell.sum-click:hover { background: #191213; }
-  .out-badge {
-    font-family: var(--font-mono);
-    font-size: 9px;
-    font-weight: 500;
-    color: var(--muted);
-    border: 1px solid #35353c;
-    padding: 1px 4px;
-    margin-left: 6px;
-    border-radius: 1px;
-    vertical-align: middle;
-    letter-spacing: 0.04em;
-  }
-  .p-item.elim .p-name { color: #b8b8c2; }
-  .p-item.elim .fill { background: #3f3f46; }
-  .status-pills { display: inline-flex; align-items: center; gap: 4px; }
-  .s-pill {
-    background: transparent;
-    border: 1px solid var(--rule);
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 3px 7px;
-    border-radius: 1px;
-    cursor: pointer;
-  }
-  .s-pill.on { background: #1a1a1f; border-color: #4b4b55; color: var(--ink); }
-  .insult-view { display: none; flex: 1; flex-direction: column; min-width: 0; }
-  .insult-view.active { display: flex; }
-  .insult-stats {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    border-bottom: 1px solid var(--rule);
-    background: var(--surface);
-  }
-  .insult-stat { padding: 16px 24px; border-right: 1px solid var(--rule); }
-  .insult-stat:last-child { border-right: none; }
-  .insult-item { padding: 13px 24px; border-bottom: 1px solid var(--rule-soft); display: flex; flex-direction: column; gap: 5px; }
-  .insult-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 11px; }
-  .insult-term { border: 1px solid var(--accent); color: #fca5a5; padding: 1px 6px; font-size: 10px; }
-  .insult-src { border: 1px solid #35353c; color: var(--ink-soft); padding: 1px 6px; font-size: 10px; }
-  .sum-cell {
-    padding: 16px 24px;
-    border-right: 1px solid var(--rule);
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-  }
+  .sum-cell { padding: 16px 22px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .sum-cell:last-child { border-right: none; }
-  .sum-label {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    color: var(--muted);
-    letter-spacing: 0.03em;
-  }
-  .sum-val {
-    font-family: var(--font-display);
-    font-weight: 800;
-    font-size: 44px;
-    line-height: 0.96;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: -0.01em;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .sum-val.sm { font-size: 32px; margin-top: 6px; }
-  .sum-sub {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--muted);
-    margin-top: 2px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .sum-cell.sum-click { cursor: pointer; background: transparent; border-top: none; border-bottom: none; border-left: none; text-align: left; }
+  .sum-cell.sum-click:hover { background: #191213; }
+  .sum-label { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); letter-spacing: 0.03em; }
+  .sum-val { font-family: var(--font-display); font-weight: 800; font-size: 44px; line-height: 0.96; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sum-val.sm { font-size: 30px; margin-top: 6px; }
+  .sum-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* View Tabs + Filter Bar */
-  .control-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 0 24px;
-    border-bottom: 1px solid var(--rule);
-    background: var(--surface-head);
-    min-height: 44px;
-  }
+  .control-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 24px; border-bottom: 1px solid var(--rule); background: var(--surface-head); min-height: 44px; }
   .tabs { display: flex; align-items: stretch; gap: 4px; height: 44px; }
-  .tab {
-    background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 0 14px;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--muted);
-    cursor: pointer;
-    letter-spacing: 0.03em;
-    display: inline-flex;
-    align-items: center;
-    white-space: nowrap;
-  }
+  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 0 13px; font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--muted); cursor: pointer; letter-spacing: 0.03em; display: inline-flex; align-items: center; white-space: nowrap; }
   .tab:hover { color: var(--ink); }
   .tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
   .tab.mobile-only { display: none; }
   .search-wrap { display: flex; align-items: center; gap: 8px; }
-  .search-input {
-    background: var(--bg);
-    border: 1px solid var(--rule);
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    padding: 6px 10px;
-    width: 240px;
-    border-radius: 2px;
-  }
+  .search-input { background: var(--bg); border: 1px solid var(--rule); color: var(--ink); font-family: var(--font-mono); font-size: 11.5px; padding: 6px 10px; width: 240px; border-radius: 2px; }
   .search-input::placeholder { color: #67676f; }
 
-  /* Error Banner */
-  .err-banner {
-    display: none;
-    background: #231113;
-    border-bottom: 1px solid var(--accent);
-    color: #fca5a5;
-    padding: 8px 24px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-  }
+  .err-banner { display: none; background: #231113; border-bottom: 1px solid var(--accent); color: #fca5a5; padding: 8px 24px; font-family: var(--font-mono); font-size: 11px; }
   .err-banner.show { display: block; }
 
-  /* Desktop Split Workspace */
-  .main-grid {
-    flex: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr);
-    min-height: 0;
-  }
+  .main-grid { flex: 1; display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); min-height: 0; }
   .col-left { border-right: 1px solid var(--rule); display: flex; flex-direction: column; min-width: 0; }
   .col-right { display: flex; flex-direction: column; background: var(--surface); min-width: 0; }
-
-  .sec-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 11px 24px;
-    border-bottom: 1px solid var(--rule);
-    background: var(--surface-head);
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    color: var(--muted);
-  }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 22px; border-bottom: 1px solid var(--rule); background: var(--surface-head); font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
   .sec-head strong { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; }
 
-  /* Leaderboard Table / Rows */
-  .lb-head {
-    display: grid;
-    grid-template-columns: 54px minmax(150px, 1.25fr) minmax(120px, 1.6fr) 44px 58px 82px 102px;
-    align-items: center;
-    gap: 12px;
-    padding: 9px 24px;
-    border-bottom: 1px solid var(--rule);
-    background: var(--bg);
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--muted);
-    letter-spacing: 0.05em;
-  }
-  .lb-head .r { text-align: right; }
+  .status-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .s-pill { background: transparent; border: 1px solid var(--rule); color: var(--muted); font-family: var(--font-mono); font-size: 10px; padding: 3px 7px; border-radius: 1px; cursor: pointer; }
+  .s-pill.on { background: #1a1a1f; border-color: #4b4b55; color: var(--ink); }
 
+  .lb-head { display: grid; grid-template-columns: 50px minmax(150px, 1.3fr) minmax(110px, 1.45fr) 40px 56px 76px 96px; align-items: center; gap: 10px; padding: 9px 22px; border-bottom: 1px solid var(--rule); background: var(--bg); font-family: var(--font-mono); font-size: 10px; color: var(--muted); letter-spacing: 0.05em; }
+  .lb-head .r { text-align: right; }
   .p-item { border-bottom: 1px solid var(--rule-soft); background: var(--bg); }
   .p-item:nth-child(even) { background: var(--surface-row); }
   .p-item.leader { background: var(--surface-lead); }
   .p-item.unassigned { background: #101012; border-top: 1px solid var(--rule); }
-
-  .p-row {
-    width: 100%;
-    background: transparent;
-    border: none;
-    display: grid;
-    grid-template-columns: 54px minmax(150px, 1.25fr) minmax(120px, 1.6fr) 44px 58px 82px 102px;
-    align-items: center;
-    gap: 12px;
-    padding: 9px 24px;
-    text-align: left;
-    cursor: pointer;
-    position: relative;
-    min-height: 46px;
-    font-variant-numeric: tabular-nums;
-  }
+  .p-item.elim .p-name { color: #b8b8c2; }
+  .p-item.elim .fill { background: #3f3f46; }
+  .p-row { width: 100%; background: transparent; border: none; display: grid; grid-template-columns: 50px minmax(150px, 1.3fr) minmax(110px, 1.45fr) 40px 56px 76px 96px; align-items: center; gap: 10px; padding: 9px 22px; text-align: left; cursor: pointer; position: relative; min-height: 46px; font-variant-numeric: tabular-nums; }
   .p-row:hover { background: rgba(255,255,255,0.03); }
-  .p-item.leader .p-row::before {
-    content: "";
-    position: absolute;
-    left: 0; top: 0; bottom: 0; width: 4px;
-    background: var(--accent);
-  }
-  .pos {
-    font-family: var(--font-display);
-    font-weight: 800;
-    font-size: 20px;
-    color: var(--muted);
-    line-height: 1;
-  }
+  .p-item.leader .p-row::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--accent); }
+  .pos { font-family: var(--font-display); font-weight: 800; font-size: 20px; color: var(--muted); line-height: 1; }
   .p-item.leader .pos { color: var(--ink); }
   .name-col { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .p-name { font-size: 13.5px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .p-topdonor {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .out-badge { font-family: var(--font-mono); font-size: 9px; font-weight: 500; color: var(--muted); border: 1px solid #35353c; padding: 1px 4px; margin-left: 5px; border-radius: 1px; vertical-align: middle; }
+  .whale-badge { font-family: var(--font-mono); font-size: 9px; font-weight: 600; color: #fca5a5; border: 1px solid var(--accent); padding: 1px 4px; margin-left: 5px; border-radius: 1px; vertical-align: middle; }
+  .chev { color: #8a8a93; font-family: var(--font-mono); font-size: 11px; margin-left: 5px; }
+  .p-topdonor { font-family: var(--font-mono); font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .p-topdonor b { color: var(--ink-soft); font-weight: 500; }
-
   .track { width: 100%; height: 10px; background: var(--bar-track); position: relative; }
   .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--bar-rest); }
   .p-item.leader .fill { background: var(--accent); }
   .p-item.top3 .fill { background: var(--bar-top); }
   .p-item.unassigned .fill { background: #3f3f46; }
+  .num-sc, .num-pct, .num-gap { text-align: right; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .num-usd { text-align: right; font-family: var(--font-mono); font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .num-other { display: block; font-size: 9.5px; font-weight: 400; color: var(--muted); }
 
-  .num-sc, .num-pct, .num-gap {
-    text-align: right;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .num-usd {
-    text-align: right;
-    font-family: var(--font-mono);
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--ink);
-    white-space: nowrap;
-  }
-  .num-other {
-    display: block;
-    font-size: 9.5px;
-    font-weight: 400;
-    color: var(--muted);
-  }
-  .chev { color: #8a8a93; font-family: var(--font-mono); font-size: 11px; margin-left: 6px; }
-
-  /* Expandable Top Donors Drawer per Participant */
-  .donor-drawer {
-    display: none;
-    background: var(--surface-open);
-    border-top: 1px solid var(--rule);
-    padding: 12px 24px 14px 78px;
-  }
+  .donor-drawer { display: none; background: var(--surface-open); border-top: 1px solid var(--rule); padding: 12px 22px 14px 72px; }
   .p-item.open .donor-drawer { display: block; }
-  .drawer-title {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--muted);
-    letter-spacing: 0.04em;
-    margin-bottom: 8px;
-    display: flex;
-    justify-content: space-between;
-  }
-  .d-row {
-    display: grid;
-    grid-template-columns: 28px minmax(120px, 1fr) minmax(80px, 1.1fr) 44px 86px;
-    align-items: center;
-    gap: 10px;
-    padding: 5px 0;
-    border-bottom: 1px solid #222228;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-variant-numeric: tabular-nums;
-  }
+  .drawer-title { font-family: var(--font-mono); font-size: 10px; color: var(--muted); letter-spacing: 0.04em; margin-bottom: 8px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .d-row { display: grid; grid-template-columns: 28px minmax(110px, 1fr) minmax(70px, 1.1fr) 44px 86px; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid #222228; font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .d-row:last-child { border-bottom: none; }
   .d-rank { color: var(--muted); font-size: 10.5px; }
   .d-author { color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1293,87 +1384,60 @@ DASHBOARD_HTML = r"""<!doctype html>
   .d-sc { text-align: right; color: var(--muted); font-size: 10.5px; }
   .d-usd { text-align: right; color: var(--ink); font-weight: 600; }
 
-  /* Donors Full View */
-  .donors-view { display: none; flex: 1; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
-  .donors-view.active { display: grid; }
-  .p-donors-card {
-    padding: 14px 24px;
-    border-bottom: 1px solid var(--rule);
-  }
-  .p-donors-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    margin-bottom: 8px;
-  }
+  .donors-view, .analysis-view, .insult-view { display: none; flex: 1; min-width: 0; }
+  .donors-view.active { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+  .analysis-view.active { display: flex; flex-direction: column; }
+  .insult-view.active { display: flex; flex-direction: column; }
+
+  .an-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); border-bottom: 1px solid var(--rule); }
+  .an-block { padding: 18px 22px; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); min-width: 0; }
+  .an-block:last-child { border-right: none; }
+  .an-title { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; color: var(--ink); letter-spacing: 0.04em; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .an-title span { color: var(--muted); font-weight: 400; font-size: 10px; }
+
+  .cmp-head, .cmp-row { display: grid; grid-template-columns: minmax(120px, 1.2fr) 74px 74px 86px 76px; gap: 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--rule-soft); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .cmp-head { color: var(--muted); font-size: 10px; border-bottom-color: var(--rule); }
+  .cmp-head .r, .cmp-row .r { text-align: right; }
+  .cmp-name { font-family: var(--font-body); font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .status-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .st-tile { border: 1px solid var(--rule); background: var(--surface); padding: 10px 12px; font-family: var(--font-mono); font-size: 11px; }
+  .st-tile .k { color: var(--muted); font-size: 9.5px; margin-bottom: 4px; }
+  .st-tile .v { color: var(--ink); font-weight: 600; }
+  .st-tile .v.off { color: var(--muted); }
+
+  .p-donors-card { padding: 14px 22px; border-bottom: 1px solid var(--rule); }
+  .p-donors-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; gap: 8px; }
   .p-donors-head h3 { font-size: 14px; font-weight: 700; }
   .p-donors-head span { font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .g-row {
-    display: grid;
-    grid-template-columns: 34px minmax(130px, 1.2fr) minmax(80px, 1fr) 44px 92px;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 24px;
-    border-bottom: 1px solid var(--rule-soft);
-    font-variant-numeric: tabular-nums;
-  }
+  .g-row { display: grid; grid-template-columns: 34px minmax(130px, 1.2fr) minmax(80px, 1fr) 44px 92px; align-items: center; gap: 10px; padding: 10px 22px; border-bottom: 1px solid var(--rule-soft); font-variant-numeric: tabular-nums; }
   .g-row:nth-child(even) { background: var(--surface-row); }
   .g-who { min-width: 0; }
   .g-author { font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .g-break { font-family: var(--font-mono); font-size: 10px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Live Feed */
-  .feed-item {
-    padding: 14px 22px;
-    border-bottom: 1px solid var(--rule);
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .feed-item.big { border-left: 3px solid var(--accent); padding-left: 19px; }
+  .insult-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--rule); background: var(--surface); }
+  .insult-stat { padding: 16px 22px; border-right: 1px solid var(--rule); }
+  .insult-stat:last-child { border-right: none; }
+  .insult-item { padding: 13px 22px; border-bottom: 1px solid var(--rule-soft); display: flex; flex-direction: column; gap: 5px; }
+  .insult-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 11px; flex-wrap: wrap; }
+  .insult-term { border: 1px solid var(--accent); color: #fca5a5; padding: 1px 6px; font-size: 10px; }
+  .insult-src { border: 1px solid #35353c; color: var(--ink-soft); padding: 1px 6px; font-size: 10px; }
+
+  .feed-item { padding: 13px 20px; border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 5px; }
+  .feed-item.big { border-left: 3px solid var(--accent); padding-left: 17px; }
   .feed-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-  .feed-amt {
-    font-family: var(--font-display);
-    font-weight: 800;
-    font-size: 24px;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink);
-  }
+  .feed-amt { font-family: var(--font-display); font-weight: 800; font-size: 24px; line-height: 1; font-variant-numeric: tabular-nums; color: var(--ink); }
   .feed-time { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .feed-mid { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-  .feed-author {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--ink-soft);
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .feed-target {
-    flex-shrink: 0;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--ink);
-    border: 1px solid #35353c;
-    padding: 2px 6px;
-    background: #1c1c20;
-  }
+  .feed-author { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-soft); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .feed-target { flex-shrink: 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink); border: 1px solid #35353c; padding: 2px 6px; background: #1c1c20; }
   .feed-target.lead { border-color: var(--accent); color: #fff; }
   .feed-msg { font-size: 13px; line-height: 1.42; color: #b8b8c0; word-break: break-word; }
-  .empty {
-    padding: 28px 24px;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.5;
-  }
+  .empty { padding: 24px 22px; color: var(--muted); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; }
 
-  /* Desktop visibility */
-  .main-grid.hidden, .donors-view.hidden { display: none; }
+  .main-grid.hidden { display: none; }
 
-  /* Mobile (< 960px) */
   @media (max-width: 960px) {
     .topbar { padding: 0 12px; height: 50px; width: 100%; }
     .brand { gap: 8px; flex: 1; min-width: 0; }
@@ -1382,22 +1446,20 @@ DASHBOARD_HTML = r"""<!doctype html>
     .btn-csv { padding: 4px 8px; font-size: 10px; }
 
     .summary-strip { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
-    .sum-cell { padding: 11px 12px; border-bottom: 1px solid var(--rule); min-width: 0; overflow: hidden; }
+    .sum-cell { padding: 10px 12px; border-bottom: 1px solid var(--rule); min-width: 0; overflow: hidden; }
     .sum-cell:nth-child(2n) { border-right: none; }
-    .sum-cell:nth-child(5) { grid-column: 1 / -1; border-right: none; border-bottom: none; display: flex; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 8px; }
-    .sum-cell:nth-child(5) .sum-val.sm { margin-top: 0; font-size: 24px; }
-    .sum-val { font-size: 28px; }
-    .sum-val.sm { font-size: 19px; margin-top: 3px; }
+    .sum-cell:nth-child(5) { grid-column: 1 / -1; border-right: none; border-bottom: none; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .sum-cell:nth-child(5) .sum-val.sm { margin-top: 0; font-size: 22px; }
+    .sum-val { font-size: 26px; }
+    .sum-val.sm { font-size: 18px; margin-top: 3px; }
     .sum-label { font-size: 9.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sum-sub { font-size: 9.5px; }
 
-    .control-bar { padding: 0 10px 8px; flex-wrap: wrap; gap: 6px; width: 100%; }
-    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; }
-    .tab { justify-content: center; padding: 0 2px; font-size: 10.5px; }
+    .control-bar { padding: 0 8px 8px; flex-wrap: wrap; gap: 6px; width: 100%; }
+    .tabs { width: 100%; height: 42px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; }
+    .tab { justify-content: center; padding: 0 2px; font-size: 10px; letter-spacing: 0; }
     .tab.mobile-only { display: inline-flex; }
     .tab .d-lbl { display: none; }
-    .insult-stat { padding: 12px; }
-    .insult-item { padding: 11px 12px; }
     .search-wrap { width: 100%; }
     .search-input { width: 100%; min-height: 36px; font-size: 12.5px; }
 
@@ -1406,58 +1468,38 @@ DASHBOARD_HTML = r"""<!doctype html>
     .main-grid[data-mobile-tab="ranking"] .col-right { display: none; }
     .main-grid[data-mobile-tab="feed"] .col-left { display: none; }
 
-    .sec-head { padding: 9px 12px; font-size: 9.5px; flex-wrap: wrap; gap: 4px; }
+    .sec-head { padding: 9px 12px; font-size: 9.5px; flex-wrap: wrap; gap: 6px; }
     .lb-head { display: none; }
 
-    .p-row {
-      width: 100%;
-      max-width: 100%;
-      grid-template-columns: 28px minmax(0, 1fr) auto;
-      grid-template-areas:
-        "pos name usd"
-        "pos bar bar"
-        "pos donor donor";
-      gap: 6px 8px;
-      padding: 11px 12px;
-      overflow: hidden;
-    }
+    .p-row { width: 100%; max-width: 100%; grid-template-columns: 28px minmax(0, 1fr) auto; grid-template-areas: "pos name usd" "pos bar bar" "pos donor donor"; gap: 6px 8px; padding: 11px 12px; overflow: hidden; }
     .p-row .pos { grid-area: pos; font-size: 20px; align-self: start; padding-top: 1px; }
     .p-row .name-col { grid-area: name; min-width: 0; }
     .p-row .p-topdonor, .p-row .num-sc, .p-row .num-pct, .p-row .num-gap { display: none; }
     .p-row .p-name { font-size: 14px; }
     .p-row .track { grid-area: bar; height: 8px; width: 100%; }
     .p-row .num-usd { grid-area: usd; font-size: 13px; text-align: right; }
-    .p-row .m-donor-line {
-      grid-area: donor;
-      font-family: var(--font-mono);
-      font-size: 10px;
-      color: var(--muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      min-width: 0;
-    }
+    .p-row .m-donor-line { grid-area: donor; font-family: var(--font-mono); font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
     .p-row .m-donor-line b { color: var(--ink-soft); font-weight: 500; }
 
     .donor-drawer { padding: 10px 12px 12px 12px; width: 100%; overflow: hidden; }
     .d-row { grid-template-columns: 22px minmax(0, 1fr) 36px 72px; gap: 6px; font-size: 11px; }
     .d-track { display: none; }
 
-    .donors-view { grid-template-columns: minmax(0, 1fr); width: 100%; }
-    .donors-view .col-left { border-right: none; }
+    .donors-view.active { grid-template-columns: minmax(0, 1fr); }
+    .an-grid { grid-template-columns: minmax(0, 1fr); }
+    .an-block { border-right: none; padding: 14px 12px; }
+    .cmp-head, .cmp-row { grid-template-columns: minmax(90px, 1fr) 54px 54px 66px; font-size: 10px; }
+    .cmp-hide-m { display: none; }
     .g-row { grid-template-columns: 28px minmax(0, 1fr) 42px 78px; gap: 8px; padding: 10px 12px; }
     .g-row .pos { font-size: 17px; }
     .g-row .d-track { display: none; }
-    .p-donors-card { padding: 12px; }
-    .feed-item { padding: 12px; }
+    .p-donors-card, .insult-stat, .insult-item, .feed-item { padding: 11px 12px; }
     .feed-item.big { padding-left: 9px; }
   }
   @media (min-width: 961px) {
     .m-donor-line { display: none; }
   }
-  @media (prefers-reduced-motion: reduce) {
-    * { scroll-behavior: auto !important; }
-  }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 </style>
 </head>
 <body>
@@ -1482,7 +1524,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span class="sum-sub" id="otherCurr">Esperando envíos</span>
     </div>
     <div class="sum-cell">
-      <span class="sum-label">Super Chats registrados</span>
+      <span class="sum-label">Super Chats</span>
       <div class="sum-val sm" id="totalSc">0</div>
       <span class="sum-sub" id="avgSc">Promedio $0.00</span>
     </div>
@@ -1492,11 +1534,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span class="sum-sub" id="leaderSub">Sin donaciones asignadas</span>
     </div>
     <div class="sum-cell">
-      <span class="sum-label">Mayor donador global</span>
+      <span class="sum-label">Mayor donador</span>
       <div class="sum-val sm" id="topDonorGlobal">—</div>
-      <span class="sum-sub" id="topDonorSub">0 mensajes de chat leídos</span>
+      <span class="sum-sub" id="topDonorSub">0 mensajes leídos</span>
     </div>
-    <button class="sum-cell sum-click" type="button" onclick="setView('insults')" style="text-align:left;border-top:none;border-bottom:none;border-left:none;background:transparent">
+    <button class="sum-cell sum-click" type="button" onclick="setView('insults')">
       <span class="sum-label">Insultos a Alofoke</span>
       <div class="sum-val sm" id="insultTotal">0</div>
       <span class="sum-sub" id="insultSub">0 chat · 0 SC</span>
@@ -1507,15 +1549,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="tabs">
       <button class="tab active" type="button" data-view="ranking">Ranking</button>
       <button class="tab" type="button" data-view="donors"><span class="d-lbl">Top&nbsp;</span>Donadores</button>
-      <button class="tab mobile-only" type="button" data-view="feed">En Vivo</button>
+      <button class="tab" type="button" data-view="analysis">Análisis</button>
       <button class="tab" type="button" data-view="insults">Alofoke</button>
+      <button class="tab mobile-only" type="button" data-view="feed">En Vivo</button>
     </div>
     <div class="search-wrap">
       <input class="search-input" id="filterInput" type="search" placeholder="Filtrar participante, @donador o texto..." aria-label="Filtrar datos" />
     </div>
   </nav>
 
-  <!-- Main Ranking + Feed View -->
+  <!-- Main Ranking + Feed -->
   <main class="main-grid" id="mainGrid" data-mobile-tab="ranking">
     <section class="col-left">
       <div class="sec-head">
@@ -1527,64 +1570,80 @@ DASHBOARD_HTML = r"""<!doctype html>
         </div>
       </div>
       <div class="lb-head">
-        <span>POS</span>
-        <span>PARTICIPANTE</span>
-        <span>DISTRIBUCIÓN</span>
-        <span class="r">SC</span>
-        <span class="r">CUOTA</span>
-        <span class="r">DIF.</span>
-        <span class="r">USD</span>
+        <span>POS</span><span>PARTICIPANTE</span><span>DISTRIBUCIÓN</span>
+        <span class="r">SC</span><span class="r">CUOTA</span><span class="r">DIF.</span><span class="r">USD</span>
       </div>
       <div id="lbRows"></div>
     </section>
 
     <aside class="col-right">
-      <div class="sec-head">
-        <strong>REGISTRO EN VIVO</strong>
-        <span id="feedCount">0 envíos</span>
-      </div>
+      <div class="sec-head"><strong>REGISTRO EN VIVO</strong><span id="feedCount">0 envíos</span></div>
       <div id="feedList"></div>
     </aside>
   </main>
 
-  <!-- Dedicated Top Donors View -->
-  <section class="donors-view hidden" id="donorsView">
+  <!-- Top Donors View -->
+  <section class="donors-view" id="donorsView">
     <div class="col-left">
-      <div class="sec-head">
-        <strong>TOP 25 DONADORES GLOBALES</strong>
-        <span>Suma total por cuenta</span>
-      </div>
+      <div class="sec-head"><strong>TOP 25 DONADORES GLOBALES</strong><span>Suma equivalente en USD</span></div>
       <div id="globalDonors"></div>
     </div>
     <aside class="col-right">
-      <div class="sec-head">
-        <strong>TOP DONADORES POR PARTICIPANTE</strong>
-        <span>Top 5 de cada concursante</span>
-      </div>
+      <div class="sec-head"><strong>TOP DONADORES POR PARTICIPANTE</strong><span>Top 5 de cada concursante</span></div>
       <div id="participantDonors"></div>
     </aside>
   </section>
 
-  <!-- Dedicated Alofoke Insults / Criticism View -->
+  <!-- Full Analytics View -->
+  <section class="analysis-view" id="analysisView">
+    <div class="an-grid">
+      <div class="an-block">
+        <div class="an-title">USD POR HORA (UTC) <span id="hourlyMeta">Baseline 0</span></div>
+        <div id="hourlyChart"></div>
+      </div>
+      <div class="an-block">
+        <div class="an-title">DETECTOR DE PICOS (VENTANA 5 MIN) <span>≥ $50 o ≥ 4 SC de una cuenta</span></div>
+        <div id="spikesList"></div>
+      </div>
+    </div>
+
+    <div class="an-block" style="border-right:none">
+      <div class="an-title">COMPARATIVA: CHAT ORGÁNICO vs SUPER CHATS EN VIVO vs TABLA OFICIAL <span id="offMeta">Cargando corte oficial...</span></div>
+      <div class="cmp-head">
+        <span>PARTICIPANTE</span>
+        <span class="r">CHAT %</span>
+        <span class="r">SC VIVO %</span>
+        <span class="r cmp-hide-m">OFICIAL %</span>
+        <span class="r">OFIC. PTS</span>
+      </div>
+      <div id="cmpRows"></div>
+    </div>
+
+    <div class="an-grid">
+      <div class="an-block">
+        <div class="an-title">DESGLOSE POR MONEDA / PAÍS <span>Convertido con FX en vivo</span></div>
+        <div id="currList"></div>
+      </div>
+      <div class="an-block">
+        <div class="an-title">MEMBRESÍAS Y REGALOS <span id="memMeta">0 nuevas · 0 regaladas</span></div>
+        <div id="memList"></div>
+      </div>
+    </div>
+
+    <div class="an-block" style="border-right:none;border-bottom:none">
+      <div class="an-title">ESTADO DE ALERTAS, PERSISTENCIA Y DIRECTOS <span>Configurables vía env vars en Render</span></div>
+      <div class="status-row" id="integGrid"></div>
+    </div>
+  </section>
+
+  <!-- Alofoke Insults View -->
   <section class="insult-view" id="insultsView">
     <div class="insult-stats">
-      <div class="insult-stat">
-        <div class="sum-label">Total detectados</div>
-        <div class="sum-val sm" id="insStatAll">0</div>
-      </div>
-      <div class="insult-stat">
-        <div class="sum-label">Chat en vivo</div>
-        <div class="sum-val sm" id="insStatChat">0</div>
-      </div>
-      <div class="insult-stat">
-        <div class="sum-label">Super Chats</div>
-        <div class="sum-val sm" id="insStatSc">0</div>
-      </div>
+      <div class="insult-stat"><div class="sum-label">Total detectados</div><div class="sum-val sm" id="insStatAll">0</div></div>
+      <div class="insult-stat"><div class="sum-label">Chat en vivo</div><div class="sum-val sm" id="insStatChat">0</div></div>
+      <div class="insult-stat"><div class="sum-label">Super Chats</div><div class="sum-val sm" id="insStatSc">0</div></div>
     </div>
-    <div class="sec-head">
-      <strong>REGISTRO DE INSULTOS / CRÍTICAS A ALOFOKE</strong>
-      <span>Detecta ataques a Alofoke, Foke, Santiago Matías o producción</span>
-    </div>
+    <div class="sec-head"><strong>REGISTRO DE INSULTOS / CRÍTICAS A ALOFOKE</strong><span>Ataques a Alofoke, Foke, Santiago Matías o producción</span></div>
     <div id="insultsList"></div>
   </section>
 
@@ -1600,10 +1659,8 @@ const fmtOther = obj => Object.entries(obj || {}).map(([k,v]) => `${k} ${Number(
 
 function fmtTime(utcStr) {
   if (!utcStr) return "—";
-  const iso = utcStr.replace(" UTC", "Z").replace(" ", "T");
-  const d = new Date(iso);
-  if (isNaN(d)) return utcStr;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const d = new Date(utcStr.replace(" UTC", "Z").replace(" ", "T"));
+  return isNaN(d) ? utcStr : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function setView(v) {
@@ -1611,19 +1668,13 @@ function setView(v) {
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === v));
   const mg = document.getElementById("mainGrid");
   const dv = document.getElementById("donorsView");
+  const av = document.getElementById("analysisView");
   const iv = document.getElementById("insultsView");
-  mg.classList.add("hidden");
-  dv.classList.add("hidden"); dv.classList.remove("active");
-  iv.classList.remove("active");
-  if (v === "donors") {
-    dv.classList.remove("hidden");
-    dv.classList.add("active");
-  } else if (v === "insults") {
-    iv.classList.add("active");
-  } else {
-    mg.classList.remove("hidden");
-    mg.setAttribute("data-mobile-tab", v === "feed" ? "feed" : "ranking");
-  }
+  mg.classList.add("hidden"); dv.classList.remove("active"); av.classList.remove("active"); iv.classList.remove("active");
+  if (v === "donors") dv.classList.add("active");
+  else if (v === "analysis") av.classList.add("active");
+  else if (v === "insults") iv.classList.add("active");
+  else { mg.classList.remove("hidden"); mg.setAttribute("data-mobile-tab", v === "feed" ? "feed" : "ranking"); }
 }
 
 document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
@@ -1640,6 +1691,30 @@ function toggleRow(name) {
   if (lastData) render(lastData);
 }
 
+function renderHourlyChart(series) {
+  if (!series || !series.length) return `<div class="empty" style="padding:12px 0">Esperando datos horarios...</div>`;
+  const maxV = Math.max(...series.map(x => x.usd), 1);
+  const w = 640, h = 150, padB = 22, padT = 14, innerH = h - padB - padT;
+  const gap = 4, bw = Math.max(8, (w - gap * series.length) / series.length);
+  const bars = series.map((pt, i) => {
+    const bh = Math.max(2, (pt.usd / maxV) * innerH);
+    const x = i * (bw + gap);
+    const y = padT + (innerH - bh);
+    const fill = pt.usd === maxV ? "#e10600" : "#71717a";
+    const lbl = pt.hour.slice(11, 13) + "h";
+    return `<g><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" rx="1"/>`
+      + (series.length <= 16 || i % 2 === 0 ? `<text x="${(x + bw/2).toFixed(1)}" y="${h-6}" text-anchor="middle" fill="#8a8a93" font-family="IBM Plex Mono" font-size="9">${lbl}</text>` : "")
+      + `</g>`;
+  }).join("");
+  document.getElementById("hourlyMeta").textContent = `Pico $${maxV.toFixed(2)} · Baseline 0`;
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img" aria-label="USD por hora">
+    <line x1="0" y1="${padT}" x2="${w}" y2="${padT}" stroke="#252529" stroke-width="1"/>
+    <line x1="0" y1="${padT + innerH/2}" x2="${w}" y2="${padT + innerH/2}" stroke="#1b1b1f" stroke-width="1"/>
+    <line x1="0" y1="${padT + innerH}" x2="${w}" y2="${padT + innerH}" stroke="#252529" stroke-width="1"/>
+    ${bars}
+  </svg>`;
+}
+
 function render(d) {
   lastData = d;
   const q = document.getElementById("filterInput").value.trim().toLowerCase();
@@ -1654,33 +1729,25 @@ function render(d) {
   if (d.last_error) { errB.textContent = `Aviso: ${d.last_error}`; errB.classList.add("show"); }
   else { errB.classList.remove("show"); }
 
-  const totalUsd = Number(d.total_usd_equiv != null ? d.total_usd_equiv : ((d.totals_by_currency && d.totals_by_currency.USD) || 0));
+  const totalUsd = Number(d.total_usd_equiv != null ? d.total_usd_equiv : 0);
   const otherTot = Object.entries(d.totals_by_currency || {}).filter(([k]) => k !== "USD");
   const fxSrc = d.fx && d.fx.source ? d.fx.source : "fx";
   document.getElementById("totalUsd").textContent = money(totalUsd);
   document.getElementById("otherCurr").textContent = otherTot.length
-    ? "Incl. " + otherTot.map(([k,v]) => `${k} ${v}`).join(" · ") + ` (FX: ${fxSrc})`
+    ? "Incl. " + otherTot.map(([k,v]) => `${k} ${v}`).join(" · ") + ` (${fxSrc})`
     : `${d.total_chat_actions.toLocaleString("en-US")} mensajes leídos`;
 
   document.getElementById("totalSc").textContent = d.total_superchats.toLocaleString("en-US");
-  const avg = d.total_superchats > 0 ? totalUsd / d.total_superchats : 0;
-  document.getElementById("avgSc").textContent = `Promedio ${money(avg)}`;
+  document.getElementById("avgSc").textContent = `Promedio ${money(d.total_superchats > 0 ? totalUsd / d.total_superchats : 0)}`;
 
   const lb = d.leaderboard || [];
   const lead = lb[0] && (lb[0].usd > 0 || lb[0].count > 0) ? lb[0] : null;
   document.getElementById("leaderName").textContent = lead ? lead.participant.toUpperCase() : "—";
-  if (lead && lb[1]) {
-    const diff = lead.usd - lb[1].usd;
-    document.getElementById("leaderSub").textContent = `${money(lead.usd)} · +${money(diff)} vs #2`;
-  } else {
-    document.getElementById("leaderSub").textContent = "Esperando envíos asignados";
-  }
+  document.getElementById("leaderSub").textContent = (lead && lb[1]) ? `${money(lead.usd)} · +${money(lead.usd - lb[1].usd)} vs #2` : "Esperando envíos";
 
   const gTop = (d.global_top_donors || [])[0];
   document.getElementById("topDonorGlobal").textContent = gTop ? gTop.author : "—";
-  document.getElementById("topDonorSub").textContent = gTop
-    ? `${money(gTop.usd)} · ${gTop.count} SC · ${gTop.primary_participant}`
-    : `${d.total_chat_actions.toLocaleString("en-US")} msgs leídos`;
+  document.getElementById("topDonorSub").textContent = gTop ? `${money(gTop.usd)} · ${gTop.count} SC · ${gTop.primary_participant}` : `${d.total_chat_actions.toLocaleString("en-US")} msgs`;
 
   const ins = d.alofoke_insults || { total: 0, chat: 0, superchat: 0, recent: [] };
   document.getElementById("insultTotal").textContent = Number(ins.total || 0).toLocaleString("en-US");
@@ -1689,38 +1756,21 @@ function render(d) {
   document.getElementById("insStatChat").textContent = Number(ins.chat || 0).toLocaleString("en-US");
   document.getElementById("insStatSc").textContent = Number(ins.superchat || 0).toLocaleString("en-US");
 
-  const insList = (ins.recent || []).filter(it => {
-    if (!q) return true;
-    return (it.author || "").toLowerCase().includes(q)
-      || (it.term || "").toLowerCase().includes(q)
-      || (it.message || "").toLowerCase().includes(q);
-  });
+  const insList = (ins.recent || []).filter(it => !q || (it.author||"").toLowerCase().includes(q) || (it.term||"").toLowerCase().includes(q) || (it.message||"").toLowerCase().includes(q));
   document.getElementById("insultsList").innerHTML = insList.length
-    ? insList.map(it => `
-        <div class="insult-item">
-          <div class="insult-top">
-            <span style="display:inline-flex;align-items:center;gap:6px">
-              <span class="insult-src">${esc(it.source)}</span>
-              <span class="insult-term">${esc(it.term)}</span>
-              <span style="color:var(--ink)">${esc(it.author)}</span>
-            </span>
-            <span class="feed-time">${fmtTime(it.timestamp)}</span>
-          </div>
-          <p class="feed-msg">${esc(it.message)}</p>
-        </div>`).join("")
+    ? insList.map(it => `<div class="insult-item"><div class="insult-top"><span style="display:inline-flex;align-items:center;gap:6px"><span class="insult-src">${esc(it.source)}</span><span class="insult-term">${esc(it.term)}</span><span style="color:var(--ink)">${esc(it.author)}</span></span><span class="feed-time">${fmtTime(it.timestamp)}</span></div><p class="feed-msg">${esc(it.message)}</p></div>`).join("")
     : `<div class="empty">Aún no se han detectado insultos o críticas dirigidas a Alofoke / producción.</div>`;
 
+  // Leaderboard
   const maxUsd = Math.max(lead ? lead.usd : 0, 1);
-
   const filteredLb = lb.filter(x => {
     if (statusFilter === "active" && x.eliminated) return false;
     if (statusFilter === "out" && !x.eliminated) return false;
     if (!q) return true;
-    if (x.participant.toLowerCase().includes(q)) return true;
-    return (x.top_donors || []).some(dn => dn.author.toLowerCase().includes(q));
+    return x.participant.toLowerCase().includes(q) || (x.top_donors || []).some(dn => dn.author.toLowerCase().includes(q));
   });
 
-  const rowsHtml = filteredLb.map((x) => {
+  const rowsHtml = filteredLb.map(x => {
     const realIdx = lb.indexOf(x);
     const isLeader = realIdx === 0 && x.usd > 0;
     const isTop3 = realIdx < 3 && x.usd > 0;
@@ -1729,170 +1779,139 @@ function render(d) {
     const gap = isLeader || x.usd === 0 ? "—" : "-" + money(lead.usd - x.usd).replace(".00","");
     const otherStr = fmtOther(x.other);
     const td = x.top_donor;
-    const tdText = td ? `Top: <b>${esc(td.author)}</b> · ${money(td.usd)}` : "Sin donaciones";
+    const whalePct = Number(x.whale_pct || 0);
+    const isWhale = whalePct >= 65 && x.usd >= 20;
+    const tdText = td ? `Top: <b>${esc(td.author)}</b> · ${money(td.usd)} (${whalePct.toFixed(0)}%)` : (x.chat_mentions > 0 ? `${x.chat_mentions} menc. en chat` : "Sin donaciones");
     const dMax = td ? Math.max(td.usd, 1) : 1;
     const outTag = x.eliminated ? `<span class="out-badge">OUT</span>` : "";
+    const whaleTag = isWhale ? `<span class="whale-badge">BALLENA</span>` : "";
 
     const drawerBody = (x.top_donors && x.top_donors.length)
-      ? x.top_donors.map((dn, idx) => `
-          <div class="d-row ${idx === 0 ? "d-first" : ""}">
-            <span class="d-rank">${String(idx+1).padStart(2,"0")}</span>
-            <span class="d-author">${esc(dn.author)}</span>
-            <div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/dMax*100).toFixed(1):0}%"></div></div>
-            <span class="d-sc">${dn.count} SC</span>
-            <span class="d-usd">${money(dn.usd)}</span>
-          </div>`).join("")
+      ? x.top_donors.map((dn, idx) => `<div class="d-row ${idx === 0 ? "d-first" : ""}"><span class="d-rank">${String(idx+1).padStart(2,"0")}</span><span class="d-author">${esc(dn.author)}</span><div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/dMax*100).toFixed(1):0}%"></div></div><span class="d-sc">${dn.count} SC</span><span class="d-usd">${money(dn.usd)}</span></div>`).join("")
       : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Aún no hay Super Chats registrados para ${esc(x.participant)}.</div>`;
 
-    return `
-      <div class="p-item ${isLeader ? "leader" : (isTop3 ? "top3" : "")} ${x.eliminated ? "elim" : ""} ${isOpen ? "open" : ""}">
-        <button class="p-row" type="button" onclick="toggleRow('${esc(x.participant)}')" aria-expanded="${isOpen}">
-          <span class="pos">${String(realIdx+1).padStart(2,"0")}</span>
-          <span class="name-col">
-            <span class="p-name">${esc(x.participant)}${outTag}<span class="chev">${isOpen ? "▾" : "▸"}</span></span>
-            <span class="p-topdonor">${tdText}</span>
-          </span>
-          <div class="track"><div class="fill" style="width:${barW}%"></div></div>
-          <span class="num-sc">${x.count}</span>
-          <span class="num-pct">${Number(x.share_pct || 0).toFixed(1)}%</span>
-          <span class="num-gap">${gap}</span>
-          <span class="num-usd">${money(x.usd)}${otherStr ? `<span class="num-other">${esc(otherStr)}</span>` : ""}</span>
-          <span class="m-donor-line">${x.count} SC · ${Number(x.share_pct||0).toFixed(1)}% · ${tdText}</span>
-        </button>
-        <div class="donor-drawer">
-          <div class="drawer-title"><span>TOP DONADORES DE ${esc(x.participant.toUpperCase())}</span><span>${(x.top_donors||[]).length} cuenta(s)</span></div>
-          ${drawerBody}
+    return `<div class="p-item ${isLeader?"leader":(isTop3?"top3":"")} ${x.eliminated?"elim":""} ${isOpen?"open":""}">
+      <button class="p-row" type="button" onclick="toggleRow('${esc(x.participant)}')" aria-expanded="${isOpen}">
+        <span class="pos">${String(realIdx+1).padStart(2,"0")}</span>
+        <span class="name-col">
+          <span class="p-name">${esc(x.participant)}${outTag}${whaleTag}<span class="chev">${isOpen?"▾":"▸"}</span></span>
+          <span class="p-topdonor">${tdText}</span>
+        </span>
+        <div class="track"><div class="fill" style="width:${barW}%"></div></div>
+        <span class="num-sc">${x.count}</span>
+        <span class="num-pct">${Number(x.share_pct||0).toFixed(1)}%</span>
+        <span class="num-gap">${gap}</span>
+        <span class="num-usd">${money(x.usd)}${otherStr?`<span class="num-other">${esc(otherStr)}</span>`:""}</span>
+        <span class="m-donor-line">${x.count} SC · ${Number(x.share_pct||0).toFixed(1)}% · ${tdText}</span>
+      </button>
+      <div class="donor-drawer">
+        <div class="drawer-title">
+          <span>TOP DONADORES · ${esc(x.participant.toUpperCase())}</span>
+          <span>Concentración #1: ${whalePct.toFixed(0)}% · ${x.unique_donors||0} cuentas · ${x.chat_mentions||0} menc. chat</span>
         </div>
-      </div>`;
+        ${drawerBody}
+      </div>
+    </div>`;
   }).join("");
 
   const u = d.unassigned;
-  let unassignedHtml = "";
-  if (u && (u.count > 0 || !q)) {
-    const showU = !q || "sin asignar".includes(q) || (u.top_donors || []).some(dn => dn.author.toLowerCase().includes(q));
-    if (showU && u.count > 0) {
-      const isOpen = expanded.has("Sin asignar");
-      const uBar = u.usd > 0 ? Math.max(2, (u.usd / maxUsd * 100)).toFixed(1) : "0";
-      const uMax = u.top_donor ? Math.max(u.top_donor.usd, 1) : 1;
-      const uDrawer = (u.top_donors || []).map((dn, idx) => `
-        <div class="d-row">
-          <span class="d-rank">${String(idx+1).padStart(2,"0")}</span>
-          <span class="d-author">${esc(dn.author)}</span>
-          <div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/uMax*100).toFixed(1):0}%"></div></div>
-          <span class="d-sc">${dn.count} SC</span>
-          <span class="d-usd">${money(dn.usd)}</span>
-        </div>`).join("");
-      unassignedHtml = `
-        <div class="p-item unassigned ${isOpen ? "open" : ""}">
-          <button class="p-row" type="button" onclick="toggleRow('Sin asignar')" aria-expanded="${isOpen}">
-            <span class="pos">—</span>
-            <span class="name-col">
-              <span class="p-name">Sin asignar<span class="chev">${isOpen ? "▾" : "▸"}</span></span>
-              <span class="p-topdonor">Mensajes generales sin participante</span>
-            </span>
-            <div class="track"><div class="fill" style="width:${uBar}%"></div></div>
-            <span class="num-sc">${u.count}</span>
-            <span class="num-pct">${Number(u.share_pct||0).toFixed(1)}%</span>
-            <span class="num-gap">—</span>
-            <span class="num-usd">${money(u.usd)}</span>
-            <span class="m-donor-line">${u.count} SC · Mensajes generales</span>
-          </button>
-          <div class="donor-drawer">
-            <div class="drawer-title"><span>DONADORES GENERALES (SIN PARTICIPANTE)</span><span>${u.top_donors.length} cuenta(s)</span></div>
-            ${uDrawer}
-          </div>
-        </div>`;
-    }
+  let uHtml = "";
+  if (u && u.count > 0 && statusFilter === "all" && (!q || "sin asignar".includes(q) || (u.top_donors||[]).some(dn => dn.author.toLowerCase().includes(q)))) {
+    const isOpen = expanded.has("Sin asignar");
+    const uBar = u.usd > 0 ? Math.max(2, (u.usd / maxUsd * 100)).toFixed(1) : "0";
+    const uMax = u.top_donor ? Math.max(u.top_donor.usd, 1) : 1;
+    const uDrawer = (u.top_donors||[]).map((dn, idx) => `<div class="d-row"><span class="d-rank">${String(idx+1).padStart(2,"0")}</span><span class="d-author">${esc(dn.author)}</span><div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/uMax*100).toFixed(1):0}%"></div></div><span class="d-sc">${dn.count} SC</span><span class="d-usd">${money(dn.usd)}</span></div>`).join("");
+    uHtml = `<div class="p-item unassigned ${isOpen?"open":""}"><button class="p-row" type="button" onclick="toggleRow('Sin asignar')" aria-expanded="${isOpen}"><span class="pos">—</span><span class="name-col"><span class="p-name">Sin asignar<span class="chev">${isOpen?"▾":"▸"}</span></span><span class="p-topdonor">Sin texto, múltiples o generales</span></span><div class="track"><div class="fill" style="width:${uBar}%"></div></div><span class="num-sc">${u.count}</span><span class="num-pct">${Number(u.share_pct||0).toFixed(1)}%</span><span class="num-gap">—</span><span class="num-usd">${money(u.usd)}</span><span class="m-donor-line">${u.count} SC · Generales / múltiples</span></button><div class="donor-drawer"><div class="drawer-title"><span>DONADORES SIN ASIGNAR</span><span>${(u.top_donors||[]).length} cuenta(s)</span></div>${uDrawer}</div></div>`;
   }
-  document.getElementById("lbRows").innerHTML = rowsHtml + unassignedHtml;
+  document.getElementById("lbRows").innerHTML = rowsHtml + uHtml;
 
-  // Live feed
-  const recent = (d.recent || []).filter(s => {
-    if (!q) return true;
-    return (s.author || "").toLowerCase().includes(q)
-      || (s.participant || "").toLowerCase().includes(q)
-      || (s.message || "").toLowerCase().includes(q);
-  });
-  document.getElementById("feedCount").textContent = `${recent.length} envíos`;
+  // Live Feed
   const reasonLabels = { team: "#team", apoyo: "apoyo", mencion_unica: "mención", multi_mencion: "múltiple", negativo: "negativo", vacio: "sin texto", sin_nombre: "general" };
+  const recent = (d.recent || []).filter(s => !q || (s.author||"").toLowerCase().includes(q) || (s.participant||"").toLowerCase().includes(q) || (s.message||"").toLowerCase().includes(q));
+  document.getElementById("feedCount").textContent = `${recent.length} envíos`;
   document.getElementById("feedList").innerHTML = recent.length
     ? recent.map(s => {
         const usdEq = Number(s.usd_equiv != null ? s.usd_equiv : s.amount_val || 0);
         const isFx = (s.currency || "USD").toUpperCase() !== "USD" && usdEq > 0;
-        const isBig = usdEq >= 25;
         const isLeadTag = lead && s.participant === lead.participant;
         const rTxt = reasonLabels[s.match_reason] || "";
-        return `
-          <div class="feed-item ${isBig ? "big" : ""}">
-            <div class="feed-top">
-              <span class="feed-amt">${esc(s.amount_text)}${isFx ? ` <span style="font-family:var(--font-mono);font-size:11px;font-weight:500;color:var(--muted)">≈ ${money(usdEq)} USD</span>` : ""}</span>
-              <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}</span>
-            </div>
-            <div class="feed-mid">
-              <span class="feed-author">${esc(s.author)}</span>
-              <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
-                ${rTxt ? `<span style="font-family:var(--font-mono);font-size:9.5px;color:var(--muted)">${esc(rTxt)}</span>` : ""}
-                <span class="feed-target ${isLeadTag ? "lead" : ""}">${esc(s.participant)}</span>
-              </span>
-            </div>
-            ${s.message ? `<p class="feed-msg">${esc(s.message)}</p>` : ""}
-          </div>`;
+        return `<div class="feed-item ${usdEq >= 25 ? "big" : ""}">
+          <div class="feed-top">
+            <span class="feed-amt">${esc(s.amount_text)}${isFx?` <span style="font-family:var(--font-mono);font-size:11px;font-weight:500;color:var(--muted)">≈ ${money(usdEq)} USD</span>`:""}</span>
+            <span class="feed-time" title="${esc(s.timestamp)}">${fmtTime(s.timestamp)}</span>
+          </div>
+          <div class="feed-mid">
+            <span class="feed-author">${esc(s.author)}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+              ${rTxt?`<span style="font-family:var(--font-mono);font-size:9.5px;color:var(--muted)">${esc(rTxt)}</span>`:""}
+              <span class="feed-target ${isLeadTag?"lead":""}">${esc(s.participant)}</span>
+            </span>
+          </div>
+          ${s.message ? `<p class="feed-msg">${esc(s.message)}</p>` : ""}
+        </div>`;
       }).join("")
     : `<div class="empty">Esperando Super Chats en el directo actual...</div>`;
 
-  // Global Top Donors view
-  const gList = (d.global_top_donors || []).filter(g => {
-    if (!q) return true;
-    return g.author.toLowerCase().includes(q) || g.primary_participant.toLowerCase().includes(q);
-  });
+  // Top Donors
+  const gList = (d.global_top_donors || []).filter(g => !q || g.author.toLowerCase().includes(q) || g.primary_participant.toLowerCase().includes(q));
   const gMax = gList[0] ? Math.max(gList[0].usd, 1) : 1;
   document.getElementById("globalDonors").innerHTML = gList.length
-    ? gList.map((g, i) => {
-        const br = (g.breakdown || []).map(b => `${b.participant}: ${money(b.usd)}`).join(" · ");
-        return `
-          <div class="g-row">
-            <span class="pos">${String(i+1).padStart(2,"0")}</span>
-            <div class="g-who">
-              <div class="g-author">${esc(g.author)}</div>
-              <div class="g-break">${esc(br)}</div>
-            </div>
-            <div class="d-track"><div class="d-fill" style="width:${g.usd>0?Math.max(4,g.usd/gMax*100).toFixed(1):0}%;background:${i===0?'var(--accent)':'var(--bar-top)'}"></div></div>
-            <span class="d-sc">${g.count} SC</span>
-            <span class="d-usd">${money(g.usd)}</span>
-          </div>`;
-      }).join("")
+    ? gList.map((g, i) => `<div class="g-row"><span class="pos">${String(i+1).padStart(2,"0")}</span><div class="g-who"><div class="g-author">${esc(g.author)}</div><div class="g-break">${esc((g.breakdown||[]).map(b=>`${b.participant}: ${money(b.usd)}`).join(" · "))}</div></div><div class="d-track"><div class="d-fill" style="width:${g.usd>0?Math.max(4,g.usd/gMax*100).toFixed(1):0}%;background:${i===0?'var(--accent)':'var(--bar-top)'}"></div></div><span class="d-sc">${g.count} SC</span><span class="d-usd">${money(g.usd)}</span></div>`).join("")
     : `<div class="empty">Sin donadores registrados todavía.</div>`;
 
-  // Top Donors per Participant view
   const pCards = lb.filter(x => x.count > 0 && (!q || x.participant.toLowerCase().includes(q) || x.top_donors.some(dn => dn.author.toLowerCase().includes(q))));
   document.getElementById("participantDonors").innerHTML = pCards.length
     ? pCards.map(x => {
         const localMax = x.top_donor ? Math.max(x.top_donor.usd, 1) : 1;
-        return `
-          <div class="p-donors-card">
-            <div class="p-donors-head">
-              <h3>${esc(x.participant)}</h3>
-              <span>${money(x.usd)} · ${x.count} SC</span>
-            </div>
-            ${x.top_donors.slice(0,5).map((dn, idx) => `
-              <div class="d-row">
-                <span class="d-rank">${String(idx+1).padStart(2,"0")}</span>
-                <span class="d-author">${esc(dn.author)}</span>
-                <div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/localMax*100).toFixed(1):0}%"></div></div>
-                <span class="d-sc">${dn.count} SC</span>
-                <span class="d-usd">${money(dn.usd)}</span>
-              </div>`).join("")}
-          </div>`;
+        return `<div class="p-donors-card"><div class="p-donors-head"><h3>${esc(x.participant)}${x.eliminated?' <span class="out-badge">OUT</span>':''}</h3><span>${money(x.usd)} · #1: ${Number(x.whale_pct||0).toFixed(0)}%</span></div>${x.top_donors.slice(0,5).map((dn, idx) => `<div class="d-row"><span class="d-rank">${String(idx+1).padStart(2,"0")}</span><span class="d-author">${esc(dn.author)}</span><div class="d-track"><div class="d-fill" style="width:${dn.usd>0?Math.max(4,dn.usd/localMax*100).toFixed(1):0}%"></div></div><span class="d-sc">${dn.count} SC</span><span class="d-usd">${money(dn.usd)}</span></div>`).join("")}</div>`;
       }).join("")
-    : `<div class="empty">Cuando lleguen Super Chats asignados, aquí aparecerá el Top 5 de donadores de cada participante.</div>`;
+    : `<div class="empty">Cuando lleguen Super Chats asignados aparecerán aquí.</div>`;
+
+  // Analysis View
+  document.getElementById("hourlyChart").innerHTML = renderHourlyChart(d.hourly_series || []);
+  const spikes = d.spikes || [];
+  document.getElementById("spikesList").innerHTML = spikes.length
+    ? spikes.map(sp => `<div style="padding:8px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><b style="color:#fca5a5">${esc(sp.participant)}</b> · ${esc(sp.reason)} <span style="color:var(--muted)">(${fmtTime(sp.timestamp)})</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin picos bruscos detectados en ventanas de 5 minutos.</div>`;
+
+  const off = d.official || {};
+  document.getElementById("offMeta").textContent = off.cut_title ? `Corte oficial: ${off.cut_title} · ${d.total_chat_mentions||0} menc. chat gratis` : (off.error || "Cargando...");
+  const cmpItems = [...lb].filter(x => x.usd > 0 || x.chat_mentions > 0 || x.official_pts > 0).sort((a,b) => (b.usd - a.usd) || (b.chat_mentions - a.chat_mentions) || (b.official_pts - a.official_pts));
+  document.getElementById("cmpRows").innerHTML = cmpItems.slice(0, 26).map(x => `
+    <div class="cmp-row">
+      <span class="cmp-name">${esc(x.participant)}${x.eliminated?'<span class="out-badge">OUT</span>':''}</span>
+      <span class="r">${Number(x.chat_share_pct||0).toFixed(1)}% <span style="color:var(--muted);font-size:9.5px">(${x.chat_mentions||0})</span></span>
+      <span class="r">${Number(x.share_pct||0).toFixed(1)}%</span>
+      <span class="r cmp-hide-m">${Number(x.official_share_pct||0).toFixed(1)}%</span>
+      <span class="r">${x.official_pts ? x.official_pts.toLocaleString("en-US") : "—"}</span>
+    </div>`).join("");
+
+  const cbs = d.currency_breakdown || [];
+  document.getElementById("currList").innerHTML = cbs.length
+    ? cbs.map(c => `<div class="d-row" style="grid-template-columns:52px minmax(0,1fr) 90px 58px"><span class="d-rank" style="color:var(--ink)">${esc(c.currency)}</span><span class="d-author">${Number(c.original).toLocaleString("en-US",{maximumFractionDigits:2})}</span><span class="d-usd">${money(c.usd_equiv)}</span><span class="d-sc">${Number(c.share_pct).toFixed(1)}%</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Sin monedas registradas.</div>`;
+
+  const mem = d.memberships || { total: 0, gifted: 0, recent: [] };
+  document.getElementById("memMeta").textContent = `${mem.total} nuevas · ${mem.gifted} regaladas`;
+  document.getElementById("memList").innerHTML = (mem.recent && mem.recent.length)
+    ? mem.recent.slice(0, 10).map(m => `<div style="padding:7px 0;border-bottom:1px solid var(--rule-soft);font-family:var(--font-mono);font-size:11px"><span class="insult-src">${esc(m.type)}</span> <b>${esc(m.author)}</b> · <span style="color:var(--muted)">${esc(m.text)}</span></div>`).join("")
+    : `<div style="font-family:var(--font-mono);font-size:11px;color:var(--muted)">Esperando compras o regalos de membresías en el chat en vivo...</div>`;
+
+  const ig = d.integrations || {};
+  document.getElementById("integGrid").innerHTML = `
+    <div class="st-tile"><div class="k">SUPABASE (POSTGRES)</div><div class="v ${ig.supabase?'':'off'}">${ig.supabase ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
+    <div class="st-tile"><div class="k">TELEGRAM ALERTS</div><div class="v ${ig.telegram?'':'off'}">${ig.telegram ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
+    <div class="st-tile"><div class="k">DISCORD WEBHOOK</div><div class="v ${ig.discord?'':'off'}">${ig.discord ? 'ACTIVO' : 'Pendiente (env var)'}</div></div>
+    <div class="st-tile"><div class="k">AUTO-CAMBIO DIRECTO</div><div class="v">${(d.stream_history||[]).length} stream(s) · c/4 min</div></div>
+    <div class="st-tile"><div class="k">ALERTA MONTO MÍN.</div><div class="v">$${Number(ig.alert_min_usd||50).toFixed(0)} USD · ${ig.alerts_sent||0} enviadas</div></div>
+    <div class="st-tile"><div class="k">FX EN VIVO</div><div class="v">${esc(fxSrc)}</div></div>`;
 }
 
 async function refresh() {
   try {
     const r = await fetch("/api/stats", { cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const d = await r.json();
-    render(d);
+    render(await r.json());
   } catch (e) {
     const errB = document.getElementById("errBanner");
     errB.textContent = `Sin conexión momentánea: ${e.message}`;

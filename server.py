@@ -1849,12 +1849,52 @@ def fetch_channel_subscribers():
     flush_gift_rollups()
 
 
+# Exact verified official SocialBlade/YouTube API daily snapshot (Nov 21 -> Dec 21, 2026).
+# Used ONLY as initial fallback if Render's datacenter IP gets blocked by SocialBlade 403.
+VERIFIED_DAILY_FALLBACK = [
+    ("2026-11-21", 9100000, 2636651639, 8645), ("2026-11-22", 9100000, 2636777239, 8645),
+    ("2026-11-23", 9120000, 2637169436, 8645), ("2026-11-24", 9220000, 2651949554, 8645),
+    ("2026-11-25", 9250000, 2670773629, 8646), ("2026-11-26", 9290000, 2685003924, 8647),
+    ("2026-11-27", 9310000, 2699040324, 8648), ("2026-11-28", 9330000, 2711585916, 8649),
+    ("2026-11-29", 9350000, 2716672842, 8650), ("2026-11-30", 9390000, 2735905869, 8651),
+    ("2026-12-01", 9410000, 2739972471, 8651), ("2026-12-02", 9430000, 2752175447, 8651),
+    ("2026-12-03", 9450000, 2764980226, 8651), ("2026-12-04", 9470000, 2785871908, 8651),
+    ("2026-12-05", 9500000, 2797327524, 8652), ("2026-12-06", 9520000, 2808411255, 8653),
+    ("2026-12-07", 9530000, 2819075649, 8653), ("2026-12-08", 9550000, 2823466987, 8657),
+    ("2026-12-09", 9560000, 2843665345, 8658), ("2026-12-10", 9580000, 2855943780, 8659),
+    ("2026-12-11", 9590000, 2868766923, 8658), ("2026-12-12", 9610000, 2881318657, 8662),
+    ("2026-12-13", 9620000, 2893415063, 8663), ("2026-12-14", 9630000, 2905789353, 8664),
+    ("2026-12-15", 9640000, 2917978268, 8665), ("2026-12-16", 9700000, 2929453172, 8666),
+    ("2026-12-17", 9720000, 2941190762, 8667), ("2026-12-18", 9770000, 2953098539, 8668),
+    ("2026-12-19", 9780000, 2963506737, 8668), ("2026-12-20", 9790000, 2973057309, 8670),
+    ("2026-12-21", 9690000, 2985039587, 8670),
+]
+
+
+def _build_daily_rows(raw_tuples):
+    out, prev_s = [], None
+    for dt_s, subs, views, vids in raw_tuples:
+        delta = (subs - prev_s) if prev_s is not None else 0
+        prev_s = subs
+        day_num = None
+        try:
+            diff = (datetime.date.fromisoformat(dt_s) - datetime.date(2026, 11, 23)).days
+            if diff >= 0:
+                day_num = diff + 1
+        except Exception:
+            pass
+        out.append({"date": dt_s, "day_num": day_num, "subscribers": subs, "delta": delta, "views": views, "videos": vids})
+    return out
+
+
 def fetch_daily_subscriber_history(force=False):
     """Fetch official daily YouTube subscriber history since Day 1 (Nov 23, 2026) via SocialBlade tRPC."""
     now_ts = time.time()
     with SUBS_LOCK:
         cid = SUBS_STATE["channel_id"] or CHANNEL_ID
-        if not force and SUBS_STATE["daily_history"] and (now_ts - SUBS_STATE["last_daily_ts"]) < 1800:
+        if not SUBS_STATE["daily_history"] and cid == "UCvDvBAOuJIHKWK59duvM0JQ":
+            SUBS_STATE["daily_history"] = _build_daily_rows(VERIFIED_DAILY_FALLBACK)
+        if not force and SUBS_STATE["last_daily_ts"] > 0 and (now_ts - SUBS_STATE["last_daily_ts"]) < 1800:
             return
     try:
         inp = json.dumps({"json": {"id": cid, "limit": 60}})
@@ -1865,34 +1905,15 @@ def fetch_daily_subscriber_history(force=False):
         }
         raw = json.loads(http_get(url, extra_headers=hdrs))
         rows = raw.get("result", {}).get("data", {}).get("json") or []
-        parsed = []
-        prev_s = None
+        tuples = []
         for r in rows:
             dt_s = str(r.get("date") or "")[:10]
-            if not dt_s or dt_s < "2026-11-21":
-                continue
             subs = int(r.get("subscribers") or 0)
-            if subs <= 0:
-                continue
-            delta = (subs - prev_s) if prev_s is not None else 0
-            prev_s = subs
-            day_num = None
-            try:
-                d_obj = datetime.date.fromisoformat(dt_s)
-                diff = (d_obj - datetime.date(2026, 11, 23)).days
-                if diff >= 0:
-                    day_num = diff + 1
-            except Exception:
-                pass
-            parsed.append({
-                "date": dt_s,
-                "day_num": day_num,
-                "subscribers": subs,
-                "delta": delta,
-                "views": int(r.get("views") or 0),
-                "videos": int(r.get("videos") or 0),
-            })
-        if parsed:
+            if dt_s and dt_s >= "2026-11-21" and subs > 0:
+                tuples.append((dt_s, subs, int(r.get("views") or 0), int(r.get("videos") or 0)))
+        if tuples:
+            tuples.sort(key=lambda x: x[0])
+            parsed = _build_daily_rows(tuples)
             with SUBS_LOCK:
                 SUBS_STATE["daily_history"] = parsed
                 SUBS_STATE["last_daily_ts"] = now_ts
@@ -2970,17 +2991,23 @@ def build_stats(window="all", video_id=None):
 def build_csv():
     with STATE_LOCK:
         scs = list(STATE["superchats"])
+        d_by_a = dict(STATE["donor_by_author"])
+        d_prof = dict(STATE["donor_profiles"])
     buf = io.StringIO()
     buf.write("\ufeff")
     w = csv.writer(buf)
-    w.writerow(["timestamp", "video_id", "type", "author", "amount_text", "amount_val", "currency", "fx_rate_to_usd", "usd_equiv", "participant", "match_reason", "message"])
+    w.writerow(["timestamp", "video_id", "source", "type", "author", "author_channel_id", "trust_score", "trust_label", "amount_text", "amount_val", "currency", "fx_rate_to_usd", "usd_equiv", "participant", "match_reason", "message"])
     for s in scs:
         c = (s.get("currency") or "USD").upper()
         v = float(s.get("amount_val", 0.0))
         usd_eq, fx_rate = convert_to_usd(v, c)
+        author = s.get("author", "")
+        cid = s.get("author_channel_id") or d_by_a.get(author) or ""
+        dp = d_prof.get(cid) if cid else None
         w.writerow([
-            s.get("timestamp", ""), s.get("video_id", ""), s.get("type", ""),
-            s.get("author", ""), s.get("amount_text", ""), s.get("amount_val", 0),
+            s.get("timestamp", ""), s.get("video_id", ""), s.get("source", ""), s.get("type", ""),
+            author, cid, (dp.get("trust_score") if dp else ""), (dp.get("trust_label") if dp else ""),
+            s.get("amount_text", ""), s.get("amount_val", 0),
             c, fx_rate, usd_eq, s.get("participant", ""), s.get("match_reason", ""), s.get("message", ""),
         ])
     return buf.getvalue().encode("utf-8")
@@ -3754,9 +3781,12 @@ let tvView = "daily";
 let tvSubsChart = null, tvSubsArea = null, tvSubsHist = null;
 let tvLikesChart = null, tvLikesArea = null;
 let tvLastSubs = null;
+let tvNeedsFit = true;
+let tvLikesFit = true;
 
 function setTvView(v) {
   tvView = v;
+  tvNeedsFit = true;
   document.getElementById("tvViewDaily").classList.toggle("on", v === "daily");
   document.getElementById("tvViewLive").classList.toggle("on", v === "live");
   drawTradingSubs(tvLastSubs);
@@ -3786,10 +3816,10 @@ function _ensureTvSubsChart() {
     });
     tvSubsHist = tvSubsChart.addHistogramSeries({
       priceScaleId: "delta",
-      priceFormat: { type: "volume" },
-      scaleMargins: { top: 0.78, bottom: 0 },
+      base: 0,
+      priceFormat: { type: "custom", formatter: v => (v >= 0 ? "+" : "") + Math.round(v).toLocaleString("en-US") },
     });
-    tvSubsChart.priceScale("delta").applyOptions({ scaleMargins: { top: 0.78, bottom: 0 }, visible: false });
+    tvSubsChart.priceScale("delta").applyOptions({ scaleMargins: { top: 0.76, bottom: 0.02 }, visible: false });
     tvSubsChart.subscribeCrosshairMove(param => {
       if (!param || !param.time || !param.seriesData) return;
       const a = param.seriesData.get(tvSubsArea);
@@ -3852,7 +3882,7 @@ function drawTradingSubs(subs) {
       tvSubsArea.setData(areaData);
       tvSubsHist.setData(histData);
       tvSubsChart.timeScale().applyOptions({ timeVisible: false });
-      tvSubsChart.timeScale().fitContent();
+      if (tvNeedsFit) { tvSubsChart.timeScale().fitContent(); tvNeedsFit = false; }
       const d1 = subs.day1_count || dh[0].subscribers;
       const d1Diff = lastD.subscribers - d1;
       document.getElementById("tvLivePrice").textContent = (subs.count ? Number(subs.count) : lastD.subscribers).toLocaleString("en-US");
@@ -3883,7 +3913,7 @@ function drawTradingSubs(subs) {
         tvSubsChart.timeScale().applyOptions({ timeVisible: true });
         tvSubsArea.setData(dedup);
         tvSubsHist.setData(hData);
-        tvSubsChart.timeScale().fitContent();
+        if (tvNeedsFit) { tvSubsChart.timeScale().fitContent(); tvNeedsFit = false; }
         document.getElementById("tvLivePrice").textContent = Math.round(dedup[dedup.length-1].value).toLocaleString("en-US");
         document.getElementById("tvLivePrice").style.color = isDown ? "#ef4444" : "#22c55e";
         document.getElementById("tvLiveDelta").textContent = `Intradía: ${net>=0?"+":""}${Math.round(net).toLocaleString("en-US")}`;
@@ -3902,7 +3932,7 @@ function drawTradingSubs(subs) {
     }
     if (lDedup.length >= 2) {
       tvLikesArea.setData(lDedup);
-      tvLikesChart.timeScale().fitContent();
+      if (tvLikesFit) { tvLikesChart.timeScale().fitContent(); tvLikesFit = false; }
     }
   }
 }

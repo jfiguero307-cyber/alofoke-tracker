@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: alofoke-tracker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: YT_LIVE_URL
+        value: https://www.youtube.com/@Alofokeradioshow/live

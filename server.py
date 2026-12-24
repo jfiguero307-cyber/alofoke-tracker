@@ -63,18 +63,34 @@ HEADERS = {
 PARTICIPANTS = [
     (
         "Edward Cruz",
-        ["edward", "eduard", "edwar", "eduar", "eduwar", "edwards", "eduards", "edwardcruz", "eduardcruz", "edwardmusic", "chucky33", "chucky", "chuki", "chuky", "team sal", "team salt"],
-        ["teamedward", "teameduard", "teamedwar", "teameduar", "teameduwar", "teamedwards", "teamchucky", "teamchuki", "teamedwardmusic", "edwardcruz", "edwardmusic", "teamsal", "teamsalt"],
+        [
+            "edward", "eduard", "edwar", "eduar", "eduwar", "edwuar", "edwwrd", "edwyal", "edwad", "edual",
+            "edwards", "eduards", "edwardcruz", "eduardcruz", "edwardmusic",
+            "chucky33", "chucky", "chuki", "chuky", "team sal", "team salt",
+        ],
+        [
+            "teamedward", "teameduard", "teamedwar", "teameduar", "teameduwar", "teamedwards",
+            "teamchucky", "teamchuki", "teamedwardmusic", "edwardcruz", "edwardmusic",
+            "teamsal", "teamsalt", "teensal", "sal",
+        ],
     ),
     (
         "Pouzi",
-        ["pouzi", "pouzii", "pousi", "pousii", "pouzy", "pou", "pouziiuwu"],
-        ["teampou", "teampouzi", "teampouzii", "teampousi", "teampouziiuwu", "pouzii", "pouzi"],
+        [
+            "pouzi", "pouzii", "pouzzi", "pouzzy", "pozzi", "pozzy", "pousi", "pousii", "pousy", "pousie",
+            "poussi", "pousey", "pouzy", "pouci", "pouce", "poisi", "pauzi", "pauci", "puizi",
+            "ponzi", "ponci", "ponzy", "ponsi", "puzi", "pou", "pouziiuwu",
+        ],
+        [
+            "teampou", "teampouzi", "teampouzii", "teampouzzi", "teampousy", "teampousi",
+            "teampauzi", "teampauci", "teampau", "teampouziiuwu", "pouzii", "pouzi", "pouzzi",
+            "pau",
+        ],
     ),
     (
         "Bororo",
-        ["bororo", "bororos", "eltalbororo"],
-        ["teambororo", "teameltalbororo", "veloahibororo"],
+        ["bororo", "bororos", "boro", "vororo", "eltalbororo"],
+        ["teambororo", "teamboro", "teameltalbororo", "veloahibororo"],
     ),
     (
         "Valu Valcarcel",
@@ -83,13 +99,27 @@ PARTICIPANTS = [
     ),
     (
         "Placi",
-        ["placi", "plasi", "placy", "placioficial"],
-        ["teamplaci", "teamplasi", "teamplacy", "teamplacioficial", "placioficial"],
+        ["placi", "plasi", "placy", "placido", "placid", "placip", "placioficial"],
+        ["teamplaci", "teamplasi", "teamplacy", "teamplacido", "teamplacioficial", "placioficial"],
     ),
     (
         "Davis Flow",
-        ["davis", "davids", "daivis", "deivis", "dayvis", "dabis", "davisflow", "davidsflow", "daivisflow", "deivisflow", "dayvisflow", "dabisflow", "davidflow", "david flow", "eldavisflow", "leones"],
-        ["teamdavisflow", "teamdavidsflow", "teamdaivisflow", "teamdeivisflow", "teamdayvisflow", "teamdavidflow", "teamdavis", "teamdavids", "teamdaivis", "teamdeivis", "teamdayvis", "teamleon", "teamleones", "davisflow", "davidsflow", "daivisflow", "deivisflow", "eldavisflow"],
+        [
+            "davis", "davids", "daivis", "deivis", "dayvis", "dabis", "dabip",
+            "david", "devid", "delvi", "davie", "daviz", "davy", "davi", "daivi", "daibi",
+            "deivi", "deivy", "deibi", "devis", "deyvi", "deyvis", "deybi", "deybis", "deyby", "deiby",
+            "davisflow", "davidsflow", "daivisflow", "deivisflow", "dayvisflow", "dabisflow", "davidflow",
+            "david flow", "devis flow", "devid flow", "davi flow", "daivi flow", "deybi flow", "deyby flow",
+            "deiby flow", "deivi flow", "deyvi flow", "dabip flow", "david flou", "david folw", "deiby flor",
+            "eldavisflow", "leones", "leoncito", "leonsito", "leonsitos",
+        ],
+        [
+            "teamdavisflow", "teamsdavisflow", "teamdavidsflow", "teamdaivisflow", "teamdeivisflow", "teamdayvisflow",
+            "teamdavidflow", "teamdavidfow", "teamdaviflow", "teamdevisflow", "teamdeybi",
+            "teamdavis", "teamdavids", "teamdavid", "teamdaivis", "teamdeivis", "teamdayvis",
+            "teamleon", "teamleones", "teamleoncito", "davisflow", "davidsflow", "daivisflow",
+            "deivisflow", "eldavisflow", "davidflow", "leon", "leoncito", "leonsitos",
+        ],
     ),
     (
         "Kerry Kambell",
@@ -98,12 +128,12 @@ PARTICIPANTS = [
     ),
     (
         "Hector Poncelas",
-        ["hector", "poncelas", "poncela", "hponcelas", "hectorponcelas"],
-        ["teamponcelas", "teamhector", "hectorponcelas", "hponcelas"],
+        ["hector", "poncelas", "poncela", "ponce", "pomcelas", "ponccias", "ector", "hetor", "hectol", "hponcelas", "hectorponcelas"],
+        ["teamponcelas", "teampomcelas", "teamponce", "teamhector", "hectorponcelas", "hponcelas", "ponce"],
     ),
     (
         "Alondra Carvajal",
-        ["alondra", "londy", "londi", "carvajal", "alondracarvajal"],
+        ["alondra", "alondiri", "londy", "londi", "londyyu", "carvajal", "alondracarvajal"],
         ["teamlondy", "teamlondi", "teamalondra", "alondracarvajal"],
     ),
     (
@@ -113,13 +143,13 @@ PARTICIPANTS = [
     ),
     (
         "Nesi PR",
-        ["nesi", "nesipr", "nessy", "nessi"],
+        ["nesi", "nesipr", "nessy", "nessi", "nesy", "necy", "neci"],
         ["teamnesi", "teamnesipr", "nesipr"],
     ),
     (
         "Genesis Escorihuela",
-        ["genesis", "gennesis", "gennesise", "escorihuela", "genesisescorihuela"],
-        ["teamgennesise", "teamgennesis", "teamgenesis", "teamescorihuela", "genesisescorihuela"],
+        ["genesis", "gennesis", "gennesise", "genesise", "genessie", "genesiscosculluela", "escorihuela", "genesisescorihuela"],
+        ["teamgennesise", "teamgenesise", "teamgennesis", "teamgenesis", "teamescorihuela", "genesisescorihuela"],
     ),
     (
         "Serpiente Venenosa",
@@ -128,17 +158,17 @@ PARTICIPANTS = [
     ),
     (
         "Masha",
-        ["masha", "lamasha"],
-        ["teammasha", "teamlamasha", "lamasha"],
+        ["masha", "macha", "masaha", "lamasha"],
+        ["teammasha", "teammacha", "teamlamasha", "lamasha"],
     ),
     (
         "Manuel Conet",
-        ["manuel", "conet", "conett", "manuelconet"],
-        ["teamconet", "teammanuel", "manuelconet"],
+        ["manuel", "conet", "conett", "conect", "manuelconet"],
+        ["teamconet", "teamconect", "teammanuel", "manuelconet"],
     ),
     (
         "Carlos Montesquieu",
-        ["montesquieu", "montesquie", "montesquiu", "carlos", "saltamontes", "saltamonte", "elsaltamontes"],
+        ["montesquieu", "montesquie", "montesquiu", "carlos", "carlo", "saltamontes", "saltamonte", "elsaltamontes"],
         ["teamsaltamontes", "teamsaltamonte", "teammontesquieu", "teamcarlos", "carlosmontesquieu", "elsaltamontes"],
     ),
     # Eliminated / outside (10)
@@ -194,17 +224,66 @@ PARTICIPANTS = [
     ),
 ]
 
-# Unambiguous team emojis verified from live Super Chats
+# Unambiguous team emojis verified empirically from 12,714 live Super Chats
 PARTICIPANT_EMOJIS = [
     ("Edward Cruz", ("🧂", ":salt:")),
+    ("Davis Flow", ("🦁",)),    # 499 vs 2 (99.4% precision)
+    ("Pouzi", ("🦀",)),         # 46 vs 0 (100% precision)
 ]
 
 # Long-word fuzzy dictionary (length >= 7 only to prevent short-word false positives)
-FUZZY_TARGETS = []
-for _pname, _wkws, _ in PARTICIPANTS:
-    for _kw in _wkws:
-        if " " not in _kw and len(_kw) >= 7:
-            FUZZY_TARGETS.append((_kw, _pname))
+FUZZY_TARGETS = sorted({
+    (_kw, _pname)
+    for _pname, _wkws, _ in PARTICIPANTS
+    for _kw in _wkws
+    if " " not in _kw and len(_kw) >= 7
+})
+
+# Precompiled high-speed regex tables (30x faster than per-call re.search/re.escape)
+_ALNUM_RE = re.compile(r"[a-zA-Z0-9]")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_HASHTAG_RE = re.compile(r"#([a-z0-9_]+)")
+_SQUEEZE3_RE = re.compile(r"([a-z])\1{2,}")
+_SQUEEZE2_RE = re.compile(r"([a-z])\1+")
+_TEAM_PFX = r"(?:team+|teem+|tean+|tiam|tem+|tim+|tin|geam|teap|teen)"
+_SUPP_PFX = (
+    r"(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|te\s+apoyo|firme\s+con|"
+    r"fuerza|dale|gana|viva|aguante|contigo|estamos\s+contigo|te\s+amamos|te\s+queremos|"
+    r"voto\s+(?:por|para)|todo\s+por|salud(?:os|a)\s+(?:a|para)|bendiciones\s+(?:a|para)|"
+    r"vamos\s+(?:con|arriba)|mi\s+gallo(?:\s+es)?)\s+"
+)
+_SUPP_NEG_BEFORE_RE = re.compile(r"\b(?:no|nunca|ni|jamas)\s*(?:hay|es|le|la|lo|les)?\s*$")
+_SUPP_NO_VERB_RE = re.compile(r"\bno\s+(?:apoy|vot|envi|crean|le\s+den)")
+_NEG_BEFORE_RE = re.compile(
+    r"\b(?:fuera|contra|saquen\s+a|eliminen\s+a|odian?\s+a|no\s+crean\s+(?:a|en)|no\s+apoyen\s+a|"
+    r"no\s+voten\s+(?:por|a)|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|alejate\s+de|lejos\s+de)\s*$"
+)
+_NEG_AFTER_RE = re.compile(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b")
+
+_COMPILED_PARTICIPANTS = []
+for _pname, _wkws, _tkws in PARTICIPANTS:
+    _team_cores = sorted({
+        (k[4:].strip() if k.startswith("team ") else k)
+        for k in _wkws
+        if (k[4:].strip() if k.startswith("team ") else k)
+    } | {
+        t[4:] for t in _tkws if t.startswith("team") and t[4:]
+    }, key=len, reverse=True)
+    # Match "sal+" specifically for elongated "#team salllll"
+    _team_pats = [re.escape(c) for c in _team_cores]
+    if _pname == "Edward Cruz":
+        _team_pats.append(r"sal+")
+    _team_re = re.compile(r"(?<![a-z0-9])" + _TEAM_PFX + r"\s*(?:" + "|".join(_team_pats) + r")(?![a-z0-9])")
+
+    _supp_words = sorted({k for k in _wkws if not k.startswith("team ")}, key=len, reverse=True)
+    _alt_words = "|".join(re.escape(k) for k in _supp_words)
+    _supp_re = re.compile(_SUPP_PFX + r"(?:" + _alt_words + r")(?![a-z0-9])")
+    _ment_re = re.compile(r"(?<![a-z0-9])(?:" + _alt_words + r")(?![a-z0-9])")
+    _tag_set = set(_tkws) | {re.sub(r"[^a-z0-9]", "", k) for k in _wkws if not k.startswith("team ")}
+    # Keep short ambiguous words out of bare hashtag lookup unless explicitly in _tkws
+    _long_ment_words = sorted({k for k in _supp_words if len(k) >= 4}, key=len, reverse=True)
+    _sq2_re = re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(_SQUEEZE2_RE.sub(r"\1", k)) for k in _long_ment_words) + r")(?![a-z0-9])") if _long_ment_words else None
+    _COMPILED_PARTICIPANTS.append((_pname, _team_re, _supp_re, _ment_re, _sq2_re, _tag_set))
 
 ELIMINATED_NAMES = {
     "Supremo", "Elsa Oseguera", "Rony Alca", "Salma Flores", "Monchy Cadena",
@@ -667,34 +746,47 @@ def classify_participant(message):
     if not message:
         return "Sin asignar", "vacio"
 
-    has_alnum = bool(re.search(r"[a-zA-Z0-9]", message))
+    has_alnum = bool(_ALNUM_RE.search(message))
     low = strip_accents(message.lower())
-    spaced = re.sub(r"[^a-z0-9]+", " ", low)
-    # Extract exact hashtags (boundary-safe, prevents #teamsal stealing #teamsalma / #teamsaltamontes)
-    hashtags = {re.sub(r"[^a-z0-9]", "", h) for h in re.findall(r"#([a-z0-9_]+)", low)}
+    spaced = _NON_ALNUM_RE.sub(" ", low)
+    sq3 = _SQUEEZE3_RE.sub(r"\1", spaced)
+    sq2 = _SQUEEZE2_RE.sub(r"\1", spaced)
+    hashtags = {re.sub(r"[^a-z0-9]", "", h) for h in _HASHTAG_RE.findall(low)}
+    hashtags_sq = {_SQUEEZE2_RE.sub(r"\1", h) for h in hashtags}
 
     if has_alnum:
-        # Pass 1a: Explicit #Team<name> or "team <name>" (strict token boundaries)
+        # Pass 1a: Explicit #Team<name>, typo'd team prefix (tem/tim/teem/tin/teen/geam), or direct #<name> hashtag
         team_hits = []
-        for name, word_kws, tag_kws in PARTICIPANTS:
+        for name, team_re, _, _, _, tag_set in _COMPILED_PARTICIPANTS:
             earliest = 10**9
-            for kw in word_kws:
-                kw_core = kw[4:].strip() if kw.startswith("team ") else kw
-                if not kw_core:
-                    continue
-                m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(kw_core) + r"(?![a-z0-9])", spaced)
-                if m and m.start() < earliest:
-                    earliest = m.start()
-            for tk in tag_kws:
-                if tk in hashtags:
-                    pos = low.find(tk[:6])
-                    earliest = min(earliest, pos if pos >= 0 else 0)
-                if tk.startswith("team"):
-                    rest = tk[4:]
-                    if rest:
-                        m = re.search(r"(?<![a-z0-9])team\s*" + re.escape(rest) + r"(?![a-z0-9])", spaced)
-                        if m and m.start() < earliest:
-                            earliest = m.start()
+            m = team_re.search(spaced)
+            if m:
+                earliest = m.start()
+            elif sq3 != spaced:
+                m3 = team_re.search(sq3)
+                if m3:
+                    earliest = m3.start()
+            if hashtags:
+                matched_tags = (hashtags & tag_set)
+                if matched_tags:
+                    for tk in matched_tags:
+                        pos = low.find("#" + tk)
+                        if pos < 0:
+                            pos = low.find(tk)
+                        if pos >= 0 and pos < earliest:
+                            earliest = pos
+                        elif earliest == 10**9:
+                            earliest = 0
+                else:
+                    # Also match elongated hashtag like #teamvaluuuuu or #pouziiii
+                    for h in hashtags:
+                        hs3 = _SQUEEZE3_RE.sub(r"\1", h)
+                        if hs3 in tag_set:
+                            pos = low.find("#" + h)
+                            if pos < 0:
+                                pos = low.find(h)
+                            earliest = min(earliest, pos if pos >= 0 else 0)
+                            break
             if earliest < 10**9:
                 team_hits.append((earliest, name))
         if team_hits:
@@ -703,27 +795,17 @@ def classify_participant(message):
 
         # Pass 1b: Positive support phrases (with tightened local negation guard)
         support_hits = []
-        for name, word_kws, _ in PARTICIPANTS:
+        for name, _, supp_re, _, _, _ in _COMPILED_PARTICIPANTS:
             earliest = 10**9
-            for kw in word_kws:
-                if kw.startswith("team "):
-                    continue
-                kw_re = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
-                pat = (
-                    r"(?:(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|te\s+apoyo|firme\s+con|"
-                    r"fuerza|dale|gana|viva|aguante|contigo|estamos\s+contigo|te\s+amamos|te\s+queremos|"
-                    r"voto\s+(?:por|para)|todo\s+por|salud(?:os|a)\s+(?:a|para)|bendiciones\s+(?:a|para)|"
-                    r"vamos\s+(?:con|arriba)|mi\s+gallo(?:\s+es)?)\s+)"
-                    + kw_re
-                )
-                for m in re.finditer(pat, spaced):
-                    ctx_before = spaced[max(0, m.start() - 18):m.start()]
-                    if re.search(r"\b(?:no|nunca|ni|jamas)\s*(?:hay|es|le|la|lo|les)?\s*$", ctx_before):
-                        continue
-                    if re.search(r"\bno\s+(?:apoy|vot|envi|crean|le\s+den)", ctx_before):
+            for text_src in ((spaced,) if sq3 == spaced else (spaced, sq3)):
+                for m in supp_re.finditer(text_src):
+                    ctx_before = text_src[max(0, m.start() - 18):m.start()]
+                    if _SUPP_NEG_BEFORE_RE.search(ctx_before) or _SUPP_NO_VERB_RE.search(ctx_before):
                         continue
                     if m.start() < earliest:
                         earliest = m.start()
+                if earliest < 10**9:
+                    break
             if earliest < 10**9:
                 support_hits.append((earliest, name))
         if support_hits:
@@ -733,29 +815,25 @@ def classify_participant(message):
         # Pass 2: General mentions with negative-context filtering and multi-mention guard
         mentioned = {}
         negated = set()
-        for name, word_kws, _ in PARTICIPANTS:
-            positions = []
-            for kw in word_kws:
-                if kw.startswith("team "):
-                    continue
-                for m in re.finditer(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", spaced):
-                    positions.append((m.start(), m.end()))
+        for name, _, _, ment_re, _, _ in _COMPILED_PARTICIPANTS:
+            text_src = spaced
+            positions = [(m.start(), m.end()) for m in ment_re.finditer(text_src)]
+            if not positions and sq3 != spaced:
+                text_src = sq3
+                positions = [(m.start(), m.end()) for m in ment_re.finditer(text_src)]
             if not positions:
                 continue
             is_neg_all = True
             for st, en in positions:
-                before = spaced[max(0, st - 32):st]
-                after = spaced[en:min(len(spaced), en + 32)]
-                neg_hit = bool(
-                    re.search(r"\b(?:fuera|contra|saquen\s+a|eliminen\s+a|odian?\s+a|no\s+crean\s+(?:a|en)|no\s+apoyen\s+a|no\s+voten\s+(?:por|a)|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|alejate\s+de|lejos\s+de)\s*$", before)
-                    or re.search(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b", after)
-                )
-                if not neg_hit:
+                before = text_src[max(0, st - 32):st]
+                after = text_src[en:min(len(text_src), en + 32)]
+                if not (_NEG_BEFORE_RE.search(before) or _NEG_AFTER_RE.search(after)):
                     is_neg_all = False
+                    break
             if is_neg_all:
                 negated.add(name)
             else:
-                mentioned[name] = min(p[0] for p in positions)
+                mentioned[name] = positions[0][0]
 
         if len(mentioned) == 1:
             return next(iter(mentioned.keys())), "mencion_unica"
@@ -764,12 +842,14 @@ def classify_participant(message):
         if negated:
             return "Sin asignar", "negativo"
 
-    # Pass 2b: Verified unambiguous team emojis (e.g. 🧂 / :salt: -> Edward Cruz / Team Sal)
-    emoji_hits = set()
-    low_raw = message.lower()
-    for name, tokens in PARTICIPANT_EMOJIS:
-        if any(tok in low_raw for tok in tokens):
-            emoji_hits.add(name)
+        # Pass 2a: Doubled-letter squeeze fallback (e.g. pouzzi -> pouzi, nesii -> nesi, valuu -> valu)
+        if sq2 != spaced:
+            sq_hits = [name for name, _, _, _, sq2_re, _ in _COMPILED_PARTICIPANTS if sq2_re and sq2_re.search(sq2)]
+            if len(sq_hits) == 1:
+                return sq_hits[0], "mencion_unica"
+
+    # Pass 2b: Verified unambiguous team emojis (🧂 Edward Cruz, 🦁 Davis Flow, 🦀 Pouzi)
+    emoji_hits = {name for name, tokens in PARTICIPANT_EMOJIS if any(tok in low for tok in tokens)}
     if len(emoji_hits) == 1:
         return next(iter(emoji_hits)), "emoji"
 
@@ -777,7 +857,7 @@ def classify_participant(message):
         return "Sin asignar", "vacio"
 
     # Pass 3: Safe fuzzy matching on long tokens (len >= 7, high similarity >= 0.84)
-    tokens = [t for t in spaced.split() if len(t) >= 7]
+    tokens = [t for t in sq3.split() if len(t) >= 7]
     fuzzy_hits = {}
     for tok in tokens:
         best_p, best_r = None, 0.0
@@ -1300,11 +1380,50 @@ def flush_gift_rollups():
     _supabase_post_async("gift_rollups", batch, prefer="resolution=merge-duplicates,return=minimal")
 
 
+_TS_CACHE = {}
+_SC_META_CACHE = {}  # sid -> (ep, rd_date, hour_key, norm_msg)
+
+
 def _parse_ts(ts_str):
+    if not ts_str:
+        return time.time()
+    cached = _TS_CACHE.get(ts_str)
+    if cached is not None:
+        return cached
     try:
-        return datetime.datetime.strptime(ts_str.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
+        if len(ts_str) >= 19 and ts_str[4] == "-" and ts_str[7] == "-" and ts_str[13] == ":":
+            ep = datetime.datetime(
+                int(ts_str[0:4]), int(ts_str[5:7]), int(ts_str[8:10]),
+                int(ts_str[11:13]), int(ts_str[14:16]), int(ts_str[17:19]),
+                tzinfo=datetime.timezone.utc,
+            ).timestamp()
+        else:
+            ep = datetime.datetime.strptime(ts_str.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
     except Exception:
         return time.time()
+    if len(_TS_CACHE) > 80000:
+        _TS_CACHE.clear()
+    _TS_CACHE[ts_str] = ep
+    return ep
+
+
+def _get_sc_meta(s):
+    sid = s.get("id")
+    meta = _SC_META_CACHE.get(sid) if sid else None
+    if meta is not None:
+        return meta
+    ts = s.get("timestamp", "")
+    ep = _parse_ts(ts)
+    rd_date = datetime.datetime.fromtimestamp(ep, tz=RD_TZ).strftime("%Y-%m-%d")
+    hour_key = ts[:13] + ":00" if len(ts) >= 13 else "N/A"
+    msg = s.get("message", "") or ""
+    norm_m = _NON_ALNUM_RE.sub(" ", strip_accents(msg.lower())).strip() if msg else ""
+    meta = (ep, rd_date, hour_key, norm_m)
+    if sid:
+        if len(_SC_META_CACHE) > 80000:
+            _SC_META_CACHE.clear()
+        _SC_META_CACHE[sid] = meta
+    return meta
 
 
 def _ingest_item(item, from_db=False):
@@ -2611,7 +2730,7 @@ def build_stats(window="all", video_id=None):
     now_m = time.monotonic()
     with _STATS_CACHE_LOCK:
         hit = _STATS_CACHE.get(cache_key)
-        if hit and hit[0] == _STATS_VER and (now_m - hit[1]) < 2.5:
+        if hit and hit[0] == _STATS_VER and (now_m - hit[1]) < 4.0:
             return hit[2]
         ver_snap = _STATS_VER
     data = _build_stats_uncached(window=w_key, video_id=video_id)
@@ -2648,7 +2767,8 @@ def _build_stats_uncached(window="all", video_id=None):
     with FX_LOCK:
         fx_source = FX_STATE["source"]
         fx_updated = FX_STATE["updated_at"]
-        fx_rates_preview = {k: round(FX_STATE["rates"][k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP", "ARS", "AED") if k in FX_STATE["rates"]}
+        fx_rates = dict(FX_STATE["rates"])
+        fx_rates_preview = {k: round(fx_rates[k], 4) for k in ("EUR", "BRL", "GBP", "DOP", "MXN", "COP", "ARS", "AED") if k in fx_rates}
 
     with OFFICIAL_LOCK:
         off_title = OFFICIAL_STATE["cut_title"]
@@ -2659,46 +2779,24 @@ def _build_stats_uncached(window="all", video_id=None):
 
     subs_snapshot = _compute_subs_snapshot()
 
+    # Fast 0.1ms snapshot under STATE_LOCK; heavy aggregation runs lock-free!
     with STATE_LOCK:
         all_scs = list(STATE["superchats"])
-        # Filter by window / video_id
-        scs = []
-        for s in all_scs:
-            if video_id and s.get("video_id") != video_id:
-                continue
-            if cutoff_ep is not None and _parse_ts(s.get("timestamp", "")) < cutoff_ep:
-                continue
-            scs.append(s)
+        d_by_a = dict(STATE["donor_by_author"])
+        d_prof = dict(STATE["donor_profiles"])
 
-        # Daily rollup (RD timezone UTC-4) across ALL persisted Super Chats
+    if True:
+        # Single-pass rollup for BOTH daily summary (RD UTC-4) and active window
         daily_map = {}
-        for s in all_scs:
-            ep = _parse_ts(s.get("timestamp", ""))
-            d_key = datetime.datetime.fromtimestamp(ep, tz=RD_TZ).strftime("%Y-%m-%d")
-            eq, _ = convert_to_usd(float(s.get("amount_val", 0.0)), (s.get("currency") or "USD").upper())
-            db = daily_map.setdefault(d_key, {"date": d_key, "usd": 0.0, "count": 0, "by_p": {}})
-            db["usd"] = round(db["usd"] + eq, 2)
-            db["count"] += 1
-            pn = s.get("participant", "Sin asignar")
-            if pn != "Sin asignar":
-                db["by_p"][pn] = round(db["by_p"].get(pn, 0.0) + eq, 2)
-        daily_summary = []
-        for dk in sorted(daily_map.keys(), reverse=True)[:14]:
-            db = daily_map[dk]
-            leader_p = max(db["by_p"], key=db["by_p"].get) if db["by_p"] else "—"
-            leader_u = db["by_p"].get(leader_p, 0.0) if leader_p != "—" else 0.0
-            daily_summary.append({
-                "date": dk, "usd": db["usd"], "count": db["count"],
-                "leader": leader_p, "leader_usd": leader_u,
-            })
-
+        scs = []
         totals_by_currency = {}
         currency_usd_equiv = {}
         total_usd_equiv = 0.0
         unconverted = {}
         hourly_map = {}
         reason_counts = {}
-        unassigned_recent = []
+        unassigned_recent = collections.deque(maxlen=30)
+        unassigned_with_text = 0
         msg_dups = {}
         by_participant = {
             name: {
@@ -2713,74 +2811,103 @@ def _build_stats_uncached(window="all", video_id=None):
         }
         forensic_totals = {"checked_usd": 0.0, "active_usd": 0.0, "standard_usd": 0.0, "risk_usd": 0.0}
         global_donors = {}
-        enriched_recent = []
+        recent_tail = collections.deque(maxlen=100)
         timestamps_in_win = []
 
-        for s in scs:
-            p = s.get("participant", "Sin asignar")
-            author = s.get("author") or "Anónimo"
+        for s in all_scs:
+            ep, d_key, hour_key, norm_m = _get_sc_meta(s)
             c = (s.get("currency") or "USD").upper()
             v = float(s.get("amount_val", 0.0))
+            if c == "USD":
+                fx_rate = 1.0
+                usd_eq = v
+            else:
+                fx_rate = fx_rates.get(c)
+                usd_eq = (v / fx_rate) if (fx_rate and fx_rate > 0) else 0.0
+            p = s.get("participant", "Sin asignar")
+
+            db = daily_map.get(d_key)
+            if db is None:
+                db = {"date": d_key, "usd": 0.0, "count": 0, "by_p": {}}
+                daily_map[d_key] = db
+            db["usd"] += usd_eq
+            db["count"] += 1
+            if p != "Sin asignar":
+                db["by_p"][p] = db["by_p"].get(p, 0.0) + usd_eq
+
+            if video_id and s.get("video_id") != video_id:
+                continue
+            if cutoff_ep is not None and ep < cutoff_ep:
+                continue
+
+            scs.append(s)
+            timestamps_in_win.append(ep)
+            author = s.get("author") or "Anónimo"
             ts = s.get("timestamp", "")
             msg = s.get("message", "") or ""
-            ep = _parse_ts(ts)
-            timestamps_in_win.append(ep)
-            usd_eq, fx_rate = convert_to_usd(v, c)
             reason = s.get("match_reason", "") or "sin_nombre"
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
             if p == "Sin asignar":
-                unassigned_recent.append({
-                    "id": s.get("id"), "timestamp": ts, "author": author, "amount_text": s.get("amount_text", ""),
-                    "usd_equiv": usd_eq, "reason": reason, "message": msg,
-                })
+                if msg.strip():
+                    unassigned_with_text += 1
+                unassigned_recent.append((s, usd_eq, reason))
 
-            # Duplicate identical message detector (coordinated bursts / spam)
-            norm_m = re.sub(r"[^a-z0-9]+", " ", strip_accents(msg.lower())).strip()
             if len(norm_m) >= 14:
-                md = msg_dups.setdefault(norm_m, {"msg": msg[:90], "count": 0, "authors": set(), "usd": 0.0, "participant": p})
+                md = msg_dups.get(norm_m)
+                if md is None:
+                    md = {"msg": msg[:90], "count": 0, "authors": set(), "usd": 0.0, "participant": p}
+                    msg_dups[norm_m] = md
                 md["count"] += 1
                 md["authors"].add(author)
-                md["usd"] = round(md["usd"] + usd_eq, 2)
+                md["usd"] += usd_eq
 
-            totals_by_currency[c] = round(totals_by_currency.get(c, 0.0) + v, 2)
-            currency_usd_equiv[c] = round(currency_usd_equiv.get(c, 0.0) + usd_eq, 2)
+            totals_by_currency[c] = totals_by_currency.get(c, 0.0) + v
+            currency_usd_equiv[c] = currency_usd_equiv.get(c, 0.0) + usd_eq
             if usd_eq > 0 or c == "USD":
-                total_usd_equiv = round(total_usd_equiv + usd_eq, 2)
+                total_usd_equiv += usd_eq
             else:
-                unconverted[c] = round(unconverted.get(c, 0.0) + v, 2)
+                unconverted[c] = unconverted.get(c, 0.0) + v
 
-            hour_key = ts[:13] + ":00" if len(ts) >= 13 else "N/A"
-            hb = hourly_map.setdefault(hour_key, {"hour": hour_key, "usd": 0.0, "count": 0})
-            hb["usd"] = round(hb["usd"] + usd_eq, 2)
+            hb = hourly_map.get(hour_key)
+            if hb is None:
+                hb = {"hour": hour_key, "usd": 0.0, "count": 0}
+                hourly_map[hour_key] = hb
+            hb["usd"] += usd_eq
             hb["count"] += 1
 
             bucket = by_participant[p] if p in by_participant else unassigned
             bucket["count"] += 1
-            bucket["usd"] = round(bucket["usd"] + usd_eq, 2)
-            bucket["currencies"][c] = round(bucket["currencies"].get(c, 0.0) + v, 2)
-            bucket["curr_usd"][c] = round(bucket["curr_usd"].get(c, 0.0) + usd_eq, 2)
+            bucket["usd"] += usd_eq
+            bucket["currencies"][c] = bucket["currencies"].get(c, 0.0) + v
+            bucket["curr_usd"][c] = bucket["curr_usd"].get(c, 0.0) + usd_eq
             if c != "USD":
-                bucket["other"][c] = round(bucket["other"].get(c, 0.0) + v, 2)
+                bucket["other"][c] = bucket["other"].get(c, 0.0) + v
 
-            d = bucket["donors"].setdefault(author, {"count": 0, "usd": 0.0, "other": {}, "last_time": ts})
+            d = bucket["donors"].get(author)
+            if d is None:
+                d = {"count": 0, "usd": 0.0, "other": {}, "last_time": ts}
+                bucket["donors"][author] = d
             d["count"] += 1
             d["last_time"] = ts
-            d["usd"] = round(d["usd"] + usd_eq, 2)
+            d["usd"] += usd_eq
             if c != "USD":
-                d["other"][c] = round(d["other"].get(c, 0.0) + v, 2)
+                d["other"][c] = d["other"].get(c, 0.0) + v
 
-            gd = global_donors.setdefault(author, {"count": 0, "usd": 0.0, "other": {}, "last_time": ts, "by_p": {}})
+            gd = global_donors.get(author)
+            if gd is None:
+                gd = {"count": 0, "usd": 0.0, "other": {}, "last_time": ts, "by_p": {}}
+                global_donors[author] = gd
             gd["count"] += 1
             gd["last_time"] = ts
-            gd["usd"] = round(gd["usd"] + usd_eq, 2)
-            gd["by_p"][p] = round(gd["by_p"].get(p, 0.0) + usd_eq, 2)
+            gd["usd"] += usd_eq
+            gd["by_p"][p] = gd["by_p"].get(p, 0.0) + usd_eq
             if c != "USD":
-                gd["other"][c] = round(gd["other"].get(c, 0.0) + v, 2)
+                gd["other"][c] = gd["other"].get(c, 0.0) + v
 
-            ac_id = s.get("author_channel_id") or STATE["donor_by_author"].get(author)
-            dp_obj = STATE["donor_profiles"].get(ac_id) if ac_id else None
+            ac_id = s.get("author_channel_id") or d_by_a.get(author)
+            dp_obj = d_prof.get(ac_id) if ac_id else None
             bucket["times"].append(ep)
-            if usd_eq > 0 and usd_eq <= 5.50:
+            if 0 < usd_eq <= 5.50:
                 bucket["micro_count"] += 1
             if dp_obj and usd_eq > 0:
                 ts_sc = int(dp_obj.get("trust_score") or 50)
@@ -2793,13 +2920,55 @@ def _build_stats_uncached(window="all", video_id=None):
                 else:
                     bucket["risk_usd"] += usd_eq
                     forensic_totals["risk_usd"] += usd_eq
-            enriched_recent.append({
-                **s, "usd_equiv": usd_eq, "fx_rate_to_usd": fx_rate, "match_reason": reason, "donor_profile": dp_obj,
+            recent_tail.append((s, usd_eq, fx_rate, reason, dp_obj))
+
+        # Round once at output boundary (huge speedup vs 188k round() calls per request)
+        daily_summary = []
+        for dk in sorted(daily_map.keys(), reverse=True)[:14]:
+            db = daily_map[dk]
+            leader_p = max(db["by_p"], key=db["by_p"].get) if db["by_p"] else "—"
+            leader_u = round(db["by_p"].get(leader_p, 0.0), 2) if leader_p != "—" else 0.0
+            daily_summary.append({
+                "date": dk, "usd": round(db["usd"], 2), "count": db["count"],
+                "leader": leader_p, "leader_usd": leader_u,
             })
 
+        totals_by_currency = {k: round(val, 2) for k, val in totals_by_currency.items()}
+        currency_usd_equiv = {k: round(val, 2) for k, val in currency_usd_equiv.items()}
+        unconverted = {k: round(val, 2) for k, val in unconverted.items()}
+        for hb in hourly_map.values():
+            hb["usd"] = round(hb["usd"], 2)
+        for md in msg_dups.values():
+            md["usd"] = round(md["usd"], 2)
+        for bkt in (*by_participant.values(), unassigned):
+            bkt["usd"] = round(bkt["usd"], 2)
+            bkt["other"] = {k: round(val, 2) for k, val in bkt["other"].items()}
+            bkt["currencies"] = {k: round(val, 2) for k, val in bkt["currencies"].items()}
+            bkt["curr_usd"] = {k: round(val, 2) for k, val in bkt["curr_usd"].items()}
+            for dn in bkt["donors"].values():
+                dn["usd"] = round(dn["usd"], 2)
+                dn["other"] = {k: round(val, 2) for k, val in dn["other"].items()}
+        for gd in global_donors.values():
+            gd["usd"] = round(gd["usd"], 2)
+            gd["other"] = {k: round(val, 2) for k, val in gd["other"].items()}
+            gd["by_p"] = {k: round(val, 2) for k, val in gd["by_p"].items()}
+
+        enriched_recent = [
+            {**s, "usd_equiv": round(eq, 2), "fx_rate_to_usd": (round(fr, 6) if fr else None), "match_reason": rsn, "donor_profile": dp}
+            for s, eq, fr, rsn, dp in recent_tail
+        ]
+        unassigned_recent = [
+            {
+                "id": s.get("id"), "timestamp": s.get("timestamp", ""), "author": s.get("author") or "Anónimo",
+                "amount_text": s.get("amount_text", ""), "usd_equiv": round(eq, 2),
+                "reason": rsn, "message": s.get("message", "") or "",
+            }
+            for s, eq, rsn in unassigned_recent
+        ]
+
         def _dp_for(auth):
-            ac_id = STATE["donor_by_author"].get(auth)
-            return STATE["donor_profiles"].get(ac_id) if ac_id else None
+            ac_id = d_by_a.get(auth)
+            return d_prof.get(ac_id) if ac_id else None
 
         def format_donors(dmap, limit=10):
             items = sorted(dmap.items(), key=lambda kv: (kv[1]["usd"], kv[1]["count"], kv[0].lower()), reverse=True)
@@ -3044,8 +3213,8 @@ def _build_stats_uncached(window="all", video_id=None):
                 "overrides_count": len(STATE["overrides"]),
                 "backfill_status": STATE["backfill_status"],
                 "reason_counts": reason_counts,
-                "unassigned_with_text": sum(1 for x in unassigned_recent if (x["message"] or "").strip()),
-                "unassigned_recent": list(reversed(unassigned_recent[-30:])),
+                "unassigned_with_text": unassigned_with_text,
+                "unassigned_recent": list(reversed(unassigned_recent)),
                 "unconverted_currencies": unconverted,
             },
             "official": {

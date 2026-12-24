@@ -128,8 +128,8 @@ PARTICIPANTS = [
     ),
     (
         "Hector Poncelas",
-        ["hector", "poncelas", "poncela", "ponce", "pomcelas", "ponccias", "ector", "hetor", "hectol", "hponcelas", "hectorponcelas"],
-        ["teamponcelas", "teampomcelas", "teamponce", "teamhector", "hectorponcelas", "hponcelas", "ponce"],
+        ["hector", "poncelas", "poncela", "ponce", "pomcelas", "ponccias", "ector", "hetor", "hectol", "hponcelas", "hectorponcelas", "team espana", "espana"],
+        ["teamponcelas", "teampomcelas", "teamponce", "teamhector", "hectorponcelas", "hponcelas", "ponce", "teamespana", "espana"],
     ),
     (
         "Alondra Carvajal",
@@ -224,28 +224,25 @@ PARTICIPANTS = [
     ),
 ]
 
-# Unambiguous team emojis verified empirically from 12,714 live Super Chats
+# Unambiguous team emojis verified empirically from 12,721 live Super Chats
 PARTICIPANT_EMOJIS = [
     ("Edward Cruz", ("🧂", ":salt:")),
-    ("Davis Flow", ("🦁",)),    # 499 vs 2 (99.4% precision)
-    ("Pouzi", ("🦀",)),         # 46 vs 0 (100% precision)
+    ("Davis Flow", ("🦁",)),      # 499 vs 2 (99.4% precision)
+    ("Pouzi", ("🦀",)),           # 46 vs 0 (100% precision)
+    ("Hector Poncelas", ("🇪🇸",)), # 104 vs 7 (93.7% precision, user confirmed Team España = Hector)
 ]
-
-# Long-word fuzzy dictionary (length >= 7 only to prevent short-word false positives)
-FUZZY_TARGETS = sorted({
-    (_kw, _pname)
-    for _pname, _wkws, _ in PARTICIPANTS
-    for _kw in _wkws
-    if " " not in _kw and len(_kw) >= 7
-})
 
 # Precompiled high-speed regex tables (30x faster than per-call re.search/re.escape)
 _ALNUM_RE = re.compile(r"[a-zA-Z0-9]")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_SPLIT_ALPHA_NUM_RE = re.compile(r"([a-z])(\d)|(\d)([a-z])")
 _HASHTAG_RE = re.compile(r"#([a-z0-9_]+)")
 _SQUEEZE3_RE = re.compile(r"([a-z])\1{2,}")
 _SQUEEZE2_RE = re.compile(r"([a-z])\1+")
-_TEAM_PFX = r"(?:team+|teem+|tean+|tiam|tem+|tim+|tin|geam|teap|teen)"
+_TEAM_PFX = r"(?:team+|teem+|tean+|tiam|tem+|tim+|tin|geam|teap|tea|teen|ten)"
+_TEAM_STRIP_RE = re.compile(r"^(?:team+|teem+|tean+|tiam|tem+|tim+|tin|geam|teap|teen|tea)([a-z]{4,})$")
+_ESPANA_ORIGIN_RE = re.compile(r"\b(?:desde|en|de)\s+$")
+_ESPANA_TEAM_CTX_RE = re.compile(r"\b(?:team+|teem+|tean+|tiam|tem+|tim+|tin|geam|voy\s+a(?:\s+ti)?|activo|arriba|vamos|voto\s+por|fuerza|apoyo)\s+(?:a\s+|para\s+)?$")
 _SUPP_PFX = (
     r"(?:para|arriba|apoyo(?:\s+\w+){0,2}\s+(?:a|para)|te\s+apoyo|firme\s+con|"
     r"fuerza|dale|gana|viva|aguante|contigo|estamos\s+contigo|te\s+amamos|te\s+queremos|"
@@ -259,6 +256,188 @@ _NEG_BEFORE_RE = re.compile(
     r"no\s+voten\s+(?:por|a)|no\s+envien\s+(?:super\s*chats?\s+)?(?:a|para)|vamos\s+por|alejate\s+de|lejos\s+de)\s*$"
 )
 _NEG_AFTER_RE = re.compile(r"^\s*(?:es\s+fals[oa]|es\s+mal[oa]|es\s+hipocrita|me\s+cae\s+mal|no\s+sirve|no\s+merece|afuera|fuera|pa\s+fuera)\b")
+
+# Spanish phonetic encoder + bounded Damerau-Levenshtein (catches misspellings, swaps, v/b, s/z/c, h, y/i, ch/sh)
+_PH_GU_RE = re.compile(r"gu([ei])")
+_PH_G_RE = re.compile(r"g([ei])")
+_PH_CE_RE = re.compile(r"c([ei])")
+_PH_TRANS = str.maketrans({"v": "b", "z": "s", "k": "c", "q": "c", "y": "i", "w": "u", "x": "s"})
+
+
+def es_phonetic(word):
+    w = _SQUEEZE2_RE.sub(r"\1", word.lower())
+    w = w.replace("ph", "f").replace("qu", "c").replace("ll", "i").replace("ch", "x")
+    w = _PH_GU_RE.sub(r"g\1", w)
+    w = _PH_G_RE.sub(r"j\1", w)
+    w = _PH_CE_RE.sub(r"s\1", w)
+    w = w.replace("h", "")
+    w = w.translate(_PH_TRANS)
+    return _SQUEEZE2_RE.sub(r"\1", w)
+
+
+def damerau_le(a, b, max_d=2):
+    """Bounded Optimal String Alignment (Damerau-Levenshtein) distance; returns >max_d when exceeded."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_d:
+        return max_d + 1
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        ai = a[i - 1]
+        row_min = i
+        for j in range(1, lb + 1):
+            bj = b[j - 1]
+            cost = 0 if ai == bj else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and ai == b[j - 2] and a[i - 2] == bj:
+                val = min(val, prev2[j - 2] + 1)
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_d:
+            return max_d + 1
+        prev2 = prev
+        prev = curr
+    return prev[lb]
+
+
+# Common Spanish / chat words that must never fuzzy-match a contestant name
+_FUZZY_STOPWORDS = frozenset({
+    "para", "pero", "peso", "piso", "paso", "pasa", "pase", "pozo", "pausa", "pavo", "pago", "palo", "pato",
+    "poco", "poca", "poder", "podia", "podemos", "pobre", "poner", "ponte", "pongo", "punto", "puntos", "puede",
+    "puedo", "pueblo", "puerta", "puerto", "puesto", "puro", "pura", "puso", "porfa", "porque", "prima", "primo",
+    "prisa", "probar", "pronto", "prueba", "plaza", "plata", "playa", "plato", "placa", "plana", "plano", "pleito",
+    "pluma", "plomo", "plazo", "planeta", "planes", "placer", "casa", "caso", "cosa", "casi", "cuba", "cola",
+    "como", "cama", "cara", "caro", "cerca", "chico", "chica", "chile", "circo", "claro", "clases", "calle",
+    "campo", "canta", "cargo", "carro", "corro", "corra", "correr", "gorro", "forro", "morro", "tarro", "borra",
+    "borro", "borrar", "borracho", "borracha", "conos", "conoce", "conocer", "conecta", "conectar", "conectado",
+    "cuenta", "cuentas", "cuento", "cuanto", "cuarto", "cuida", "cuidado", "culpa", "curso", "cuerpo", "dale",
+    "dame", "dando", "dato", "dado", "dano", "debe", "deben", "deber", "debil", "decir", "deja", "deje", "dejes",
+    "desde", "despues", "dime", "dile", "dios", "dice", "dije", "dias", "duda", "dudas", "duro", "dura", "dulce",
+    "duena", "dueno", "donde", "dolar", "dolares", "edwin", "enero", "entra", "entre", "envio", "equipo", "eres",
+    "error", "esta", "este", "esto", "estos", "estas", "estar", "estan", "estoy", "estilo", "estado", "espana",
+    "espanol", "espanola", "europa", "falta", "falso", "falsa", "fama", "favor", "fecha", "feliz", "fiesta",
+    "final", "firme", "flow", "foke", "foque", "fondo", "forma", "frente", "fuego", "fuera", "fuerza", "futuro",
+    "ganar", "ganas", "gallo", "gente", "gordo", "gorda", "gracias", "grande", "grito", "grupo", "grinch", "guapo",
+    "guapa", "habla", "hace", "hacen", "hacer", "hacia", "hasta", "hecho", "hechos", "hermano", "hermana", "hola",
+    "hombre", "hora", "horas", "igual", "isla", "jamas", "jefe", "juego", "juega", "jugar", "junto", "junta",
+    "lado", "largo", "larga", "lejos", "lento", "lenta", "libre", "linda", "lindo", "lista", "listo", "llama",
+    "llega", "llego", "lleva", "llora", "loco", "loca", "lucha", "lugar", "lunes", "madre", "mala", "malo", "malas",
+    "malos", "mami", "manda", "mando", "manos", "mano", "marca", "marco", "masa", "masas", "marcha", "mancha",
+    "masha", "mayor", "mejor", "menor", "menos", "mente", "mesa", "miedo", "mierda", "mientras", "mira", "mismo",
+    "misma", "modo", "momento", "monte", "mucha", "mucho", "mueble", "mujer", "mundo", "musica", "nacio", "nacion",
+    "nada", "nadie", "nariz", "negra", "negro", "nena", "nene", "nina", "nino", "ninos", "noche", "nombre", "normal",
+    "notas", "novia", "novio", "nueva", "nuevo", "nueve", "nunca", "otros", "otras", "padre", "pagar", "pais",
+    "palos", "palomo", "paloma", "papa", "papi", "pares", "paris", "parte", "pasar", "patio", "patria", "pecho",
+    "pedir", "pelea", "pelo", "pena", "peor", "perder", "perdon", "perro", "perra", "pieza", "piensa", "pierde",
+    "pinta", "pista", "quedo", "queda", "quedan", "quema", "quien", "quiere", "quiero", "quita", "quito", "rabia",
+    "radio", "rapido", "razon", "real", "recta", "regalo", "regia", "reina", "resto", "rico", "rica", "risa",
+    "risas", "ritmo", "robar", "robo", "rompe", "ropa", "ruido", "sabe", "saben", "sabes", "sabor", "sacar", "saca",
+    "saquen", "salen", "salir", "salio", "salsa", "salta", "salto", "salud", "saluda", "saludo", "saludos", "salva",
+    "salve", "salvo", "sangre", "santo", "santa", "santos", "segun", "seguir", "selva", "semana", "senor", "senora",
+    "sentir", "serio", "seria", "show", "siempre", "siete", "sigan", "sigue", "siguen", "silla", "simple", "sino",
+    "sirve", "sitio", "sobre", "socio", "sola", "solo", "solita", "solos", "somos", "sonar", "sopa", "sube", "subir",
+    "sucia", "sucio", "suelta", "suelo", "suena", "sueno", "suerte", "sufre", "super", "susto", "suya", "suyo",
+    "tabla", "taco", "tapa", "tarde", "tarea", "tasa", "taza", "team", "techo", "tema", "temas", "tener", "tengo",
+    "terco", "texto", "tiempo", "tienda", "tiene", "tienes", "tierra", "tigre", "tiran", "tirar", "tiro", "tocar",
+    "toda", "todas", "todo", "todos", "toma", "tomar", "tonto", "toque", "toro", "torre", "trago", "trampa",
+    "tranqui", "trato", "triste", "truco", "tuvo", "unico", "unica", "unido", "unir", "usar", "usted", "ustedes",
+    "vaca", "vacio", "vago", "vaina", "vale", "valen", "valer", "vales", "valio", "valle", "valor", "vamos",
+    "vario", "vaso", "vayan", "vean", "veces", "vecino", "vecina", "vela", "vemos", "venga", "vengan", "venir",
+    "venta", "verdad", "verde", "vete", "viaje", "vicio", "vida", "video", "vieja", "viejo", "viene", "viento",
+    "villa", "vista", "visto", "viva", "vive", "vivo", "vivos", "voces", "volar", "volver", "vota", "votar",
+    "voten", "voto", "votos", "vuelve", "vuelvo", "yate", "zona", "zorro", "zorra", "alofoke", "alofoque",
+    "santiago", "matias", "caravana", "aguinaldo", "burlado", "burlados", "navidad", "cuba", "cubano", "cubana",
+    "honduras", "guatemala", "salvador", "nicaragua", "panama", "colombia", "argentina", "mexico", "peru",
+    "ecuador", "venezuela", "miami", "bronx", "brooklyn", "jersey", "chicago", "texas", "boston", "america",
+    "saludes", "salvame", "vales", "pausa", "pauta", "punto", "salga", "salgo", "saldo", "salon", "salto",
+    "edito", "eduardo", "hectarea", "victoria", "andres", "carla", "karla", "maria", "marta", "martha", "carlos",
+    "poncho", "ponte", "pones", "ponen", "ponga", "porche", "portal", "posta", "pollo", "pobre", "polvo",
+    "necio", "necia", "negro", "negra", "nervio", "nieto", "nieve", "nivel", "norma", "notas", "nueva",
+    "mesmo", "mismo", "metro", "mitad", "monchy", "mucha", "mucho", "mudos", "burla", "broma", "digna",
+    "digno", "dicha", "dicho", "divas", "doble", "dulce", "edicion", "elena", "esposa", "falta", "farsa",
+    "firma", "flora", "fobia", "fotos", "frase", "fruta", "gafas", "ganga", "garra", "gastos", "gatos",
+    "genial", "genio", "gesto", "globo", "golpe", "gorda", "gordo", "gozar", "gracia", "grado", "grano",
+    "grave", "grito", "guapa", "guapo", "guerra", "gusto", "habia", "hablo", "hijas", "hijos", "humor",
+    "ideas", "imita", "indio", "india", "joven", "joyas", "juicio", "julio", "junto", "justo", "kilos",
+    "labio", "ladra", "lagos", "lanza", "lavar", "lazo", "leche", "lecho", "legal", "letra", "leyes",
+    "lidia", "limon", "linea", "lleno", "lloro", "logro", "lonja", "lucha", "lucir", "luces", "macho",
+    "magia", "malla", "manga", "manta", "manto", "marcos", "marea", "mareo", "matan", "matar", "media",
+    "medio", "melón", "melon", "menta", "mente", "metas", "micro", "miles", "mimar", "minas", "miran",
+    "mirar", "modos", "mojar", "molde", "moler", "monas", "monos", "moral", "morir", "mosca", "motor",
+    "mover", "mozo", "mudos", "muere", "mueve", "multa", "muro", "nadar", "natas", "naves", "nidos",
+    "nina", "nino", "noble", "noite", "norte", "novia", "nubes", "nuevo", "obvio", "ocupa", "odian",
+    "oficio", "oigan", "ojala", "ondas", "opina", "opino", "orden", "oreja", "otros", "oveja", "pacto",
+    "pagan", "pague", "pajas", "palma", "pampa", "panel", "panes", "panza", "papas", "papel", "pared",
+    "pardo", "pares", "parir", "parque", "parto", "pasas", "pasen", "pasto", "patas", "patea", "pausa",
+    "peaje", "pecar", "pecas", "pegar", "peine", "pelar", "pelea", "pelis", "pelos", "penas", "peras",
+    "perla", "pesar", "pesas", "pesca", "pesos", "peste", "peto", "piano", "picar", "piden", "pides",
+    "piede", "pilas", "pilla", "pinos", "pinta", "pinto", "pisar", "pisos", "pitos", "pizca", "plaga",
+    "plano", "plata", "plato", "playa", "plaza", "pleno", "pluma", "poder", "poema", "poeta", "polen",
+    "pollo", "pomo", "ponte", "popa", "porra", "porte", "posar", "poses", "posta", "potro", "pozos",
+    "prado", "presa", "preso", "prima", "primo", "prisa", "profe", "pulga", "pulpo", "pulso", "punta",
+    "puros", "pusto", "putas", "putos", "queja", "quema", "queso", "quita", "racha", "raices", "ramos",
+    "ranas", "rango", "rapaz", "rara", "raras", "raros", "rasca", "ratas", "ratos", "rayas", "rayos",
+    "recto", "redes", "regla", "reino", "reloj", "remar", "remos", "renta", "reses", "resta", "retar",
+    "retos", "reves", "rezar", "riego", "rifa", "rimas", "riñon", "ritmo", "rival", "robas", "roble",
+    "rocas", "rodar", "rogar", "rollo", "rompa", "ronda", "ropas", "rosca", "rosas", "rotas", "rotos",
+    "rubia", "rubio", "rueda", "ruido", "rumba", "rumbo", "rumor", "rutas", "sabio", "sabia", "sacos",
+    "sacro", "sagas", "salas", "saldo", "salen", "salga", "salir", "salon", "salsa", "salta", "salto",
+    "salva", "salvo", "sanas", "sanos", "santos", "sapos", "saque", "sarten", "satan", "secar", "secos",
+    "sedas", "sello", "selva", "senda", "senos", "seres", "seria", "serio", "sesos", "setas", "sexos",
+    "sidra", "sierra", "siete", "siglo", "signo", "silla", "simil", "sinos", "sitio", "sobra", "sobre",
+    "socia", "socio", "sodas", "sogas", "soles", "solta", "sombra", "sonda", "sopa", "sopla", "sordo",
+    "sorte", "suave", "suben", "subir", "sucio", "sudan", "sudor", "suela", "suelo", "sueno", "suero",
+    "sufre", "suiza", "sumas", "sumar", "sumas", "susto", "sutil", "tabla", "tacos", "tacto", "talla",
+    "talon", "tanda", "tanque", "tanto", "tapas", "tarde", "tarea", "tarro", "tasas", "tazas", "techo",
+    "tejas", "telas", "temas", "temer", "temor", "tenis", "tenso", "terca", "terco", "texto", "tibia",
+    "tibio", "tienta", "tigre", "timon", "tinta", "tipos", "tiran", "tirar", "tiros", "tiza", "toalla",
+    "tocan", "tocar", "tomas", "tomar", "tonos", "tonta", "tonto", "topes", "toque", "toros", "torpe",
+    "torre", "torta", "tosco", "total", "traba", "traen", "traer", "traga", "trago", "traje", "trama",
+    "trapo", "trata", "trato", "traza", "trece", "trenes", "trepa", "tribu", "trigo", "tripa", "trono",
+    "tropa", "trote", "trozo", "truco", "tubos", "tumba", "tunas", "turco", "turno", "tutor", "tuyas",
+    "tuyos", "ubica", "ultim", "unida", "unido", "union", "untar", "urnas", "usado", "usura", "vacas",
+    "vacia", "vacio", "vagar", "vagos", "vaina", "valer", "vales", "valia", "valle", "valor", "vamos",
+    "vapor", "varas", "vario", "varon", "vasos", "vayas", "veces", "velar", "velas", "veloz", "vemos",
+    "venas", "vence", "venda", "vende", "venga", "venia", "venir", "venta", "verbo", "verde", "verga",
+    "verja", "verso", "verte", "vetar", "viaja", "viaje", "vicio", "vidas", "video", "vieja", "viejo",
+    "vigas", "vigor", "villa", "vinos", "viral", "virus", "visas", "visor", "vista", "visto", "vital",
+    "viuda", "viudo", "vivan", "vivir", "vivos", "vocal", "voces", "volar", "volca", "votos", "vuela",
+    "vuelo", "yemas", "yerno", "yunta", "zafra", "zanja", "zarpa", "zebra", "zonas", "zorro", "zorra",
+    "zurdo", "zurda", "misma", "dinos", "salud", "chato", "china", "chino", "chulo", "chula", "pobre",
+    "pucha", "mucho", "mucha", "ducha", "fecha", "ficha", "hecha", "hecho", "leche", "lucha", "mecha",
+    "pecho", "techo", "dicha", "bicho", "nicho", "cacho", "pacho", "tacho", "ancho", "gancho", "rancho",
+    "cancha", "plancha", "ponche", "lonche", "broche", "coche", "noche", "hacha", "racha", "tacha",
+    "facha", "gacha", "macha", "convct", "convicta", "deysi", # macha intentionally allowed!
+}) - {"macha", "edward", "eduard", "hector", "carlos", "manuel", "victor", "vanessa", "andrea", "david", "davis", "pouzi", "valu", "nesi", "placi", "bororo", "salma", "elsa", "rony", "monchy", "kerry", "londy", "alondra", "genesis", "valdiri", "conet", "supremo", "ponce", "poncelas", "mellas", "espana"}
+
+# Build canonical fuzzy/phonetic dictionaries (never include bare "espana"/"sal"/"pau"/"leon")
+_EXCLUDE_FROM_FUZZY = {"espana", "sal", "pau", "leon", "team sal", "team salt", "team espana", "3030"}
+FUZZY_TARGETS = sorted({
+    (_SQUEEZE2_RE.sub(r"\1", _kw), _pname)
+    for _pname, _wkws, _ in PARTICIPANTS
+    for _kw in _wkws
+    if " " not in _kw and len(_kw) >= 4 and _kw not in _EXCLUDE_FROM_FUZZY
+})
+# Keep phonetic map only for unambiguous codes (1 participant per phonetic code!)
+_ph_buckets = {}
+for _kw_sq, _pname in FUZZY_TARGETS:
+    if len(_kw_sq) < 5:
+        continue
+    _ph = es_phonetic(_kw_sq)
+    if len(_ph) >= 4:
+        _ph_buckets.setdefault(_ph, set()).add(_pname)
+_PHONETIC_MAP = {k: next(iter(v)) for k, v in _ph_buckets.items() if len(v) == 1}
+_FUZZY_LONG = [(k, p) for k, p in FUZZY_TARGETS if len(k) >= 7]
+_FUZZY_MED = [(k, p) for k, p in FUZZY_TARGETS if 5 <= len(k) <= 6]
+_FUZZY_SHORT = [(k, p) for k, p in FUZZY_TARGETS if len(k) == 4]
 
 _COMPILED_PARTICIPANTS = []
 for _pname, _wkws, _tkws in PARTICIPANTS:
@@ -748,14 +927,14 @@ def classify_participant(message):
 
     has_alnum = bool(_ALNUM_RE.search(message))
     low = strip_accents(message.lower())
-    spaced = _NON_ALNUM_RE.sub(" ", low)
+    spaced_raw = _NON_ALNUM_RE.sub(" ", low)
+    spaced = _SPLIT_ALPHA_NUM_RE.sub(r"\1\3 \2\4", spaced_raw)
     sq3 = _SQUEEZE3_RE.sub(r"\1", spaced)
     sq2 = _SQUEEZE2_RE.sub(r"\1", spaced)
     hashtags = {re.sub(r"[^a-z0-9]", "", h) for h in _HASHTAG_RE.findall(low)}
-    hashtags_sq = {_SQUEEZE2_RE.sub(r"\1", h) for h in hashtags}
 
     if has_alnum:
-        # Pass 1a: Explicit #Team<name>, typo'd team prefix (tem/tim/teem/tin/teen/geam), or direct #<name> hashtag
+        # Pass 1a: Explicit #Team<name>, typo'd team prefix (tem/tim/teem/tiam/tin/teen/geam/tea), or direct #<name> hashtag
         team_hits = []
         for name, team_re, _, _, _, tag_set in _COMPILED_PARTICIPANTS:
             earliest = 10**9
@@ -778,7 +957,6 @@ def classify_participant(message):
                         elif earliest == 10**9:
                             earliest = 0
                 else:
-                    # Also match elongated hashtag like #teamvaluuuuu or #pouziiii
                     for h in hashtags:
                         hs3 = _SQUEEZE3_RE.sub(r"\1", h)
                         if hs3 in tag_set:
@@ -802,6 +980,8 @@ def classify_participant(message):
                     ctx_before = text_src[max(0, m.start() - 18):m.start()]
                     if _SUPP_NEG_BEFORE_RE.search(ctx_before) or _SUPP_NO_VERB_RE.search(ctx_before):
                         continue
+                    if name == "Hector Poncelas" and m.group(0).endswith("espana") and _ESPANA_ORIGIN_RE.search(ctx_before):
+                        continue
                     if m.start() < earliest:
                         earliest = m.start()
                 if earliest < 10**9:
@@ -812,19 +992,29 @@ def classify_participant(message):
             support_hits.sort(key=lambda x: x[0])
             return support_hits[0][1], "apoyo"
 
-        # Pass 2: General mentions with negative-context filtering and multi-mention guard
+        # Pass 2: General mentions with negative-context filtering, origin guard for "España", and multi-mention guard
         mentioned = {}
         negated = set()
         for name, _, _, ment_re, _, _ in _COMPILED_PARTICIPANTS:
             text_src = spaced
-            positions = [(m.start(), m.end()) for m in ment_re.finditer(text_src)]
+            positions = [(m.start(), m.end(), m.group(0)) for m in ment_re.finditer(text_src)]
             if not positions and sq3 != spaced:
                 text_src = sq3
-                positions = [(m.start(), m.end()) for m in ment_re.finditer(text_src)]
+                positions = [(m.start(), m.end(), m.group(0)) for m in ment_re.finditer(text_src)]
             if not positions:
                 continue
+            valid_pos = []
+            for st, en, grp in positions:
+                before = text_src[max(0, st - 32):st]
+                # Guard: "Saludos desde España" / "en España" must NOT auto-assign to Hector unless explicit team/support cue
+                if name == "Hector Poncelas" and grp == "espana":
+                    if _ESPANA_ORIGIN_RE.search(before) and not _ESPANA_TEAM_CTX_RE.search(before):
+                        continue
+                valid_pos.append((st, en))
+            if not valid_pos:
+                continue
             is_neg_all = True
-            for st, en in positions:
+            for st, en in valid_pos:
                 before = text_src[max(0, st - 32):st]
                 after = text_src[en:min(len(text_src), en + 32)]
                 if not (_NEG_BEFORE_RE.search(before) or _NEG_AFTER_RE.search(after)):
@@ -833,7 +1023,7 @@ def classify_participant(message):
             if is_neg_all:
                 negated.add(name)
             else:
-                mentioned[name] = positions[0][0]
+                mentioned[name] = valid_pos[0][0]
 
         if len(mentioned) == 1:
             return next(iter(mentioned.keys())), "mencion_unica"
@@ -848,30 +1038,73 @@ def classify_participant(message):
             if len(sq_hits) == 1:
                 return sq_hits[0], "mencion_unica"
 
-    # Pass 2b: Verified unambiguous team emojis (🧂 Edward Cruz, 🦁 Davis Flow, 🦀 Pouzi)
+    # Pass 2b: Verified unambiguous team emojis (🧂 Edward Cruz, 🦁 Davis Flow, 🦀 Pouzi, 🇪🇸 Hector Poncelas)
     emoji_hits = {name for name, tokens in PARTICIPANT_EMOJIS if any(tok in low for tok in tokens)}
     if len(emoji_hits) == 1:
-        return next(iter(emoji_hits)), "emoji"
+        # Don't credit 🇪🇸 alone when preceded by "desde España"
+        only_name = next(iter(emoji_hits))
+        if not (only_name == "Hector Poncelas" and "desde espana" in spaced):
+            return only_name, "emoji"
 
     if not has_alnum:
         return "Sin asignar", "vacio"
 
-    # Pass 3: Safe fuzzy matching on long tokens (len >= 7, high similarity >= 0.84)
-    tokens = [t for t in sq3.split() if len(t) >= 7]
-    fuzzy_hits = {}
-    for tok in tokens:
-        best_p, best_r = None, 0.0
-        for kw, pname in FUZZY_TARGETS:
-            if abs(len(tok) - len(kw)) > 2:
+    # Pass 3: Spanish Phonetic + Bounded Damerau-Levenshtein misspelling detector
+    # (catches swaps like edwrad/dvaid/puozi, phonetic typos like posci/ponzu/devi, & glued #teapouziii)
+    raw_toks = spaced.split()
+    cands = []
+    for idx, t in enumerate(raw_toks):
+        if len(t) < 4 or t.isdigit():
+            continue
+        prev_t = raw_toks[idx - 1] if idx > 0 else ""
+        explicit_ctx = prev_t in ("team", "teem", "tean", "tiam", "tem", "tim", "tin", "geam", "teap", "teen", "tea") or ("#" + t in low)
+        tsq = _SQUEEZE2_RE.sub(r"\1", t)
+        # Strip glued team prefix (#teapouziii -> pouziii -> pouzi)
+        sm = _TEAM_STRIP_RE.match(tsq)
+        if sm:
+            cands.append((sm.group(1), True))
+        if tsq not in _FUZZY_STOPWORDS:
+            cands.append((tsq, explicit_ctx))
+
+    ph_hits = {}
+    for tok, is_ctx in cands:
+        if len(tok) < 4 or tok in _FUZZY_STOPWORDS:
+            continue
+        # 3a: Exact Spanish phonetic match O(1)
+        if len(tok) >= 5:
+            p_ph = _PHONETIC_MAP.get(es_phonetic(tok))
+            if p_ph:
+                ph_hits[p_ph] = max(ph_hits.get(p_ph, 0), 3)
                 continue
-            r = difflib.SequenceMatcher(None, tok, kw).ratio()
-            if r >= 0.84 and r > best_r:
-                best_p, best_r = pname, r
+        # 3b: Bounded Damerau-Levenshtein OSA (transpositions = cost 1!)
+        best_p, best_score = None, 0
+        if len(tok) >= 6:
+            for kw, pname in _FUZZY_LONG:
+                d = damerau_le(tok, kw, 2)
+                if d <= 2 and (d == 1 or len(kw) >= 8 or es_phonetic(tok) == es_phonetic(kw) or d * 4 <= len(kw)):
+                    sc = 10 - d
+                    if sc > best_score:
+                        best_p, best_score = pname, sc
+        if not best_p and len(tok) >= 4:
+            for kw, pname in _FUZZY_MED:
+                d = damerau_le(tok, kw, 1)
+                if d <= 1:
+                    sc = 9 - d
+                    if sc > best_score:
+                        best_p, best_score = pname, sc
+        if not best_p and is_ctx and len(tok) >= 4:
+            for kw, pname in _FUZZY_SHORT:
+                d = damerau_le(tok, kw, 1)
+                if d <= 1:
+                    sc = 8 - d
+                    if sc > best_score:
+                        best_p, best_score = pname, sc
         if best_p:
-            fuzzy_hits[best_p] = max(fuzzy_hits.get(best_p, 0.0), best_r)
-    if len(fuzzy_hits) == 1:
-        return next(iter(fuzzy_hits.keys())), "aproximado"
-    if len(fuzzy_hits) >= 2:
+            ph_hits[best_p] = max(ph_hits.get(best_p, 0), best_score)
+
+    if len(ph_hits) == 1:
+        return next(iter(ph_hits.keys())), "aproximado"
+    if len(ph_hits) >= 2:
         return "Sin asignar", "multi_mencion"
 
     return "Sin asignar", "sin_nombre"
